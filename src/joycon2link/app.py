@@ -207,6 +207,26 @@ def run(argv: list[str] | None = None) -> int:
         if not wait_for_previous_session(int(argv[index + 1])):
             return 1
         del argv[index:index + 2]
+    if sys.platform != "win32" or {"--help", "-h", "--list-usb"}.intersection(argv):
+        return _run_instance(argv)
+    from joycon2link.setup.windows_instance import InstanceCheckError, show_instance_notice, single_instance
+
+    try:
+        with single_instance() as acquired:
+            if acquired:
+                return _run_instance(argv)
+    except InstanceCheckError as exc:
+        show_instance_notice(f"Could not check for another running copy: {exc}")
+        return 1
+    message = "JoyCon2Link is already running. Open it from the Windows notification area."
+    if "--console" in argv:
+        print(message, file=sys.stderr)
+    else:
+        show_instance_notice(message)
+    return 0
+
+
+def _run_instance(argv: list[str]) -> int:
     config_path = None
     if "--config" in argv:
         index = argv.index("--config")
