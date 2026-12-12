@@ -369,7 +369,7 @@ index 177cce7..1052e72 100644
  
      void PublishHostState();
 diff --git a/src/hid_core/resources/mouse/nmouse.cpp b/src/hid_core/resources/mouse/nmouse.cpp
-index d904792..768fadd 100644
+index d904792..71156c7 100644
 --- a/src/hid_core/resources/mouse/nmouse.cpp
 +++ b/src/hid_core/resources/mouse/nmouse.cpp
 @@ -8,6 +8,7 @@
@@ -380,20 +380,23 @@ index d904792..768fadd 100644
  #include "common/logging.h"
  #include "common/settings.h"
  #include "core/core.h"
-@@ -80,6 +81,12 @@ void NmouseWire::Pointer::SetPosition(s32 x, s32 y) {
+@@ -80,6 +81,15 @@ void NmouseWire::Pointer::SetPosition(s32 x, s32 y) {
      host_position.reset();
  }
  
 +void NmouseWire::Pointer::MoveRelative(s32 dx, s32 dy) {
 +    const auto position = guest_position.value_or(
 +        last.attributes ? std::array{last.x, last.y} : std::array{width / 2, height / 2});
-+    SetPosition(position[0] + dx, position[1] + dy);
++    const auto advance = [](s32 origin, s32 delta, s32 extent) {
++        return static_cast<s32>(std::clamp<s64>(static_cast<s64>(origin) + delta, 0, extent));
++    };
++    SetPosition(advance(position[0], dx, width), advance(position[1], dy, height));
 +}
 +
  NmouseWire::DeviceState NmouseWire::Pointer::Sample(f32 x, f32 y, bool primary, bool secondary,
                                                     bool enabled) {
      DeviceState state{};
-@@ -115,6 +122,7 @@ struct Nmouse::Session {
+@@ -115,6 +125,7 @@ struct Nmouse::Session {
      std::array<NmouseWire::DeviceLifo, 2> lifos{};
      bool use_left;
      s64 last_update_ns{};
@@ -401,7 +404,7 @@ index d904792..768fadd 100644
      bool logged_position_request{};
      bool logged_active{};
      bool logged_movement{};
-@@ -228,7 +236,13 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+@@ -228,7 +239,13 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
      auto& session = *it->second;
      const auto now_ns = hid_core.kernel.System().CoreTiming().GetGlobalTimeNs().count();
      const bool host_active = hid_core.IsNmouseHostActive();
@@ -416,7 +419,7 @@ index d904792..768fadd 100644
      const auto* devices = hid_core.GetEmulatedDevices();
      const auto buttons = devices->GetMouseButtons();
      const bool right_click =
-@@ -237,7 +251,7 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+@@ -237,7 +254,7 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
          NmouseWire::GetNpadButtons(buttons.left != 0, right_click, session.use_left);
      const auto physical_buttons =
          enabled ? hid_core.GetEmulatedControllerByIndex(0)->GetNpadButtons().raw : NpadButton::None;
@@ -425,7 +428,7 @@ index d904792..768fadd 100644
      const bool primary = True(pad_buttons & NmouseWire::GetNpadButtons(true, false, session.use_left));
      const bool secondary =
          True(pad_buttons & NmouseWire::GetNpadButtons(false, true, session.use_left));
-@@ -245,10 +259,24 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+@@ -245,10 +262,26 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
      if (now_ns - session.last_update_ns >= 8'000'000 ||
          enabled != (session.pointer.last.attributes != 0) ||
          (enabled && pointer_buttons != session.pointer.last.buttons)) {
@@ -443,7 +446,9 @@ index d904792..768fadd 100644
 +            }
 +            session.pointer.MoveRelative(dx, dy);
 +            session.optical_position = position;
-+        } else {
++        } else if (session.optical_position) {
++            // Anchor the first desktop sample without moving the guest pointer.
++            session.pointer.ResetHostPosition();
 +            session.optical_position.reset();
 +        }
 +        const auto position = devices->GetMousePosition();
@@ -454,14 +459,17 @@ index d904792..768fadd 100644
          for (std::size_t index = 0; index < session.lifos.size(); ++index) {
              auto& lifo = session.lifos[index];
 diff --git a/src/hid_core/resources/mouse/nmouse.h b/src/hid_core/resources/mouse/nmouse.h
-index 5e9eed6..0a97006 100644
+index 5e9eed6..93d24f6 100644
 --- a/src/hid_core/resources/mouse/nmouse.h
 +++ b/src/hid_core/resources/mouse/nmouse.h
-@@ -86,6 +86,7 @@ struct Pointer {
+@@ -86,6 +86,10 @@ struct Pointer {
      DeviceState Sample(f32 x, f32 y, bool primary, bool secondary, bool enabled);
      void SetRange(s32 width, s32 height);
      void SetPosition(s32 x, s32 y);
 +    void MoveRelative(s32 dx, s32 dy);
++    void ResetHostPosition() {
++        host_position.reset();
++    }
  
      s32 width{1920};
      s32 height{1080};
