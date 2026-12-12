@@ -1,0 +1,45 @@
+name: Windows preview
+
+on:
+  push:
+    branches: [build/windows-0.2.1-preview]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5b8a37d0e1de1f6fa89cf8e1f6de4d508a5eaa40
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install build dependencies
+        run: python -m pip install -e ".[win,dev]" pyinstaller
+      - name: Run tests
+        run: |
+          python -m compileall -q src
+          python -m pytest
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - name: Build and stage
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean JoyCon2Link.spec
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
+          $package = 'dist/JoyCon2Link'
+          Copy-Item -LiteralPath joycon2link.toml,README.md,LICENSE,NOTICE -Destination $package
+          Copy-Item -LiteralPath firmware -Destination $package -Recurse
+          if (-not (Test-Path "$package/JoyCon2Link.exe")) { throw 'Executable missing' }
+          Get-FileHash "$package/JoyCon2Link.exe" -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JoyCon2Link-0.2.1-Windows-x64-Preview
+          path: dist/JoyCon2Link/
+          if-no-files-found: error
