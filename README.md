@@ -23,7 +23,7 @@ The connection paths are:
 
 ViGEmBus, installed once from <https://github.com/nefarius/ViGEmBus/releases>, is what creates the virtual Xbox pad. HidHide is optional. Each HID pad card has “Hide original from games (HidHide)”, off until you turn it on. It allow-lists this program and hides that physical device. If HidHide is not installed, the card says so and leaves the pad visible.
 
-Each Joy-Con can be a mouse. The common report's 8 bytes at offset `0x10` are read as X, Y, surface quality, and lift. Deltas move the Windows cursor (`SendInput`) or, with the tray's mouse target, the same events while you are in a game. There is no public emulator protocol for this sensor, so nothing extra is sent to Eden. The sensor pauses when it looks lifted. Hold SL+SR to toggle. The byte layout and the lift threshold are not confirmed on hardware.
+In Direct mode, select Settings → Mouse → Game to send physical optical counts to patched Lichii. Automatic mode follows the active game mouse session. Windows cursor mode and Manual output can send desktop mouse events.
 
 
 ## What was checked on hardware, and what was not
@@ -221,12 +221,31 @@ JoyCon2Link's own code is licensed under MIT. See `LICENSE`. Bundled third-party
 
 Realtek firmware in `firmware/` is not MIT. Binary redistribution is allowed by `firmware/LICENCE.rtlwifi_firmware.txt` if the copyright notice and disclaimer travel with it. Those are copied in `NOTICE`. The files are `rtl8761bu_fw.bin`, `rtl8761bu_config.bin`, `rtl8821c_fw.bin`, and `rtl8821c_config.bin`. Do not reverse engineer them, and do not use Realtek's name to promote this program. If a copy is missing, `python scripts/download_firmware.py` fetches the same linux-firmware blobs.
 
-### Lichii Direct source patch
 
-[Download the source patch](patches/Lichii-JoyCon2Link-Direct.patch) from
-[Lichii PR #3421](https://github.com/zortos293/Lichii/pull/3421) at revision
-`22c82398`. The Windows app includes a copy under `_internal/patches`.
-From a matching Lichii source checkout, run `git apply --check` on the patch
-before applying it with `git apply` and rebuilding Lichii. For the app's
-portable-build installer, select a ZIP containing the already-built Direct
-executable.
+### JoyCon2Link 0.2.3 and Lichii Direct
+
+[One combined source patch](patches/Lichii-JoyCon2Link-Direct.patch) includes
+[PR #3421](https://github.com/zortos293/Lichii/pull/3421), synchronized mapping capture,
+and the optical mouse changes. The installer includes this same file in
+`_internal/patches`. Start with a clean matching Lichii build 650 source tree.
+Run `git apply --check <patch-path>`, then `git apply <patch-path>` and rebuild.
+Do not stack older Direct or Motion Preview patches. To use a precompiled
+companion, choose the portable ZIP in Emulator setup.
+
+Settings opens inside the main window. Shortcuts has independent Manual and
+Direct choices. If both actions use SL + SR, Manual prioritizes the grip profile
+and Direct prioritizes mouse mode. Lichii owns its own Join/Split hotkey.
+The game target supports Automatic, Manual and Off. Start with the card
+unchecked for automatic return to normal. A manual selection made during a
+request lasts until release. A game can keep its sensor active between events.
+Older receivers require manual activation. A short vibration signals mouse
+changes when enabled. IMU tracing does not implement a new calibration service.
+
+Direct disables simultaneous virtual gamepad output by default. To share
+with other apps, enable it under General and restart. Steam Input may still
+open a physical USB Joy-Con independently. If desktop controls fire when
+charging, disconnect the data cable and use a separate charger.
+
+Idle sleep pauses output after five minutes. Disconnect releases the link at
+ten minutes of total inactivity. Both timers support Never. Press SYNC after
+a full idle disconnect. Closing the window exits by default on new installs.

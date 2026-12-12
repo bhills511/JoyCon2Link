@@ -219,6 +219,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     )
     for note in choice.notes:
         hub.note(note)
+    hub.dedicated = True
     hub.set_dongle(f"{choice.device.id_text}  {choice.moniker}")
     hub.note(f"opening {choice.moniker} (firmware {fw})")
 
@@ -237,24 +238,26 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     transport = None
     device = None
     for attempt in range(1, 5):
-        transport = await open_transport(choice.moniker)
-        device = Device.with_hci(
-            "JoyCon2Link",
-            Address("F0:F1:F2:F3:F4:F5"),
-            transport.source,
-            transport.sink,
-        )
+        if stop.is_set():
+            return
+        transport = None
         try:
+            transport = await asyncio.wait_for(open_transport(choice.moniker), 5.0)
+            device = Device.with_hci(
+                "JoyCon2Link", Address("F0:F1:F2:F3:F4:F5"), transport.source, transport.sink,
+            )
             await asyncio.wait_for(device.power_on(), 6.0)
             break
         except Exception as exc:
             hub.note(f"radio start attempt {attempt} failed ({type(exc).__name__}); reopening")
             try:
-                await transport.close()
+                if transport is not None:
+                    await asyncio.wait_for(transport.close(), 2.0)
             except Exception:
                 pass
             await asyncio.sleep(0.5)
     else:
+        hub.set_banner("Dedicated adapter did not respond after four attempts. Reconnect it and restart JoyCon2Link.")
         raise RuntimeError("the Bluetooth dongle did not answer after 4 tries; replug it")
     hub.note("radio powered on")
     async with transport:
@@ -324,6 +327,10 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             if info is None:
                 return
             address = str(advertisement.address)
+            if hub.link_paused(address) or not hub.idle_reconnect_allowed(
+                address, sync=info.sync_advertisement
+            ):
+                return
             if info.host_address and info.host_address != b"\x00" * 6:
                 console_host[address] = ":".join(
                     f"{byte:02X}" for byte in reversed(info.host_address)
@@ -365,6 +372,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
 
         def _release_busy(address: str) -> None:
             key = guard_key(address)
+            if guards.get(key) is not asyncio.current_task():
+                return
             busy.pop(key, None)
             guards.pop(key, None)
 
@@ -415,10 +424,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                         if device.scanning:
                             await device.stop_scanning()
                         try:
-                            # A 20s blocked connect is what missed SYNC presses.
-                            # The first try can wait; later tries stay short so
-                            # scanning resumes and a wake advertisement is seen.
-                            timeout = 8.0 if attempt else 12.0
+                            # Bound each turn on the shared radio. Resume scanning between turns.
+                            timeout = connect_budget(attempt, len(guards))
                             active = sum(
                                 1
                                 for live in hub.controllers.values()
@@ -445,13 +452,12 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                             # before the next one claims the radio.
                             await asyncio.sleep(0)
                     ran = True
-                    attempt = 0
-                    hub.remember_device(address, model)
-                    hub.set_link_state(address, "online")
+                    hub.set_link_state(address, "waiting for input")
                     hub.note(f"reconnect {model.label} {address}: link open")
                     log.info("reconnect %s %s: link open", model.label, address)
                     try:
                         await _supervise_session(connection, address, model)
+                        attempt = 0
                     except (Exception, asyncio.CancelledError):
                         try:
                             await asyncio.wait_for(device.disconnect(connection), 2.0)
@@ -467,6 +473,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     raise
                 except Exception as exc:
                     attempt += 1
+                    if hub.link_paused(address):
+                        break
                     if should_retire(attempt):
                         hub.note(
                             f"reconnect {model.label} {address}: {attempt} failed connects; "
@@ -620,6 +628,9 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 elif disconnected in done:
                     raise RuntimeError(f"link lost before first input report ({disconnected.result()})")
                 elif first_report in done:
+                    hub.remember_device(address, model)
+                    hub.set_link_state(address, "online")
+                    log.info("%s %s: input confirmed", model.label, address)
                     await session
                 else:
                     raise TimeoutError("link opened but no input report arrived within 24 seconds")
@@ -692,9 +703,9 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     )
 
                 def on_input(value: bytes) -> None:
-                    watch.feed(asyncio.get_running_loop().time())
                     try:
                         hub.on_report(address, bytes(value))
+                        watch.feed(asyncio.get_running_loop().time())
                         if not first_report.done():
                             first_report.set_result(None)
                     except Exception as exc:
@@ -761,6 +772,11 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                         )
                     except Exception as exc:
                         hub.note(f"vibration characteristic write failed: {exc}")
+                if not first_report.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(first_report), 3.0)
+                    except asyncio.TimeoutError:
+                        raise TimeoutError("no usable input after setup, retrying this hand") from None
                 hub.note(f"{model.label} reporting")
 
                 async def pump_feedback() -> None:
@@ -916,11 +932,36 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 _connect_guard(peer, label, remembered_model),
                 name=f"joycon-remembered-{mac}",
             )
-        await stop.wait()
+        try:
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    if not scan_lock.locked() and not device.scanning:
+                        try:
+                            async with scan_lock:
+                                await asyncio.wait_for(ensure_scan(), 2.0)
+                        except Exception as exc:
+                            log.warning("Scan recovery failed: %s", exc)
+                            hub.set_banner("Scanning stalled. Reconnect the dedicated adapter if this persists.")
+        finally:
+            hub.on_feedback_wake = None
+            pending = [*guards.values(), *claim_tasks]
+            if pending:
+                _, remaining = await asyncio.wait(pending, timeout=2.2)
+                for task in remaining:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
         try:
             await device.stop_scanning()
         except Exception:
             pass
+
+
+def connect_budget(attempt: int, guards: int) -> float:
+    if guards > 1:
+        return 2.5 if attempt else 3.5
+    return 4.0 if attempt else 6.0
 
 
 def format_usb_listing() -> str:

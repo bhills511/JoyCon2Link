@@ -67,7 +67,7 @@ initial_s = 1.0
 max_s = 15.0
 
 [gui]
-close_to_tray = true
+close_to_tray = false
 minimize_to_tray = true
 start_minimized = false
 start_with_windows = false
@@ -120,7 +120,8 @@ complete = false
 [mouse]
 sensitivity = 1.0
 acceleration = 1.0
-target = "cursor"
+target = "game"
+policy = "automatic"
 combo = "sl+sr"
 suppress_clicks = true
 

@@ -51,6 +51,8 @@ class AppConfig:
     supervision_timeout_ms: int = 2000
     # Tear down a link that has carried no reports for this long.
     stale_after_s: float = 5.0
+    idle_sleep_minutes: int = 5
+    idle_disconnect_minutes: int = 10
     # Interval for a controller that joins while another is already linked.
     # Measured: two hands held 7.5 ms together for fourteen minutes, so this is
     # a knob for deliberate throttling, not a workaround. Default keeps 7.5.
@@ -102,7 +104,7 @@ class AppConfig:
     # Per Joy-Con address (lower case): "dual", "sideways" or "single".
     # Missing means dual.
     modes: dict[str, str] = field(default_factory=dict)
-    close_to_tray: bool = True
+    close_to_tray: bool = False
     minimize_to_tray: bool = True
     start_minimized: bool = False
     start_with_windows: bool = False
@@ -137,6 +139,7 @@ class AppConfig:
     # Hold these on one Joy-Con to switch between dual and the saved game profile.
     mode_hold_s: float = 1.5
     mode_hold_buttons: str = "sl+sr"
+    direct_virtual: bool = False
     direct_local_shortcuts: bool = False
     # Named grip profiles, e.g. "kart". Right now "kart" drives the toggle.
     profiles: dict[str, dict] = field(default_factory=dict)
@@ -151,6 +154,11 @@ class AppConfig:
     mouse_combo: str = "sl+sr"
     mouse_hold_s: float = 0.4
     mouse_shortcut: bool = True
+    mouse_policy: str = "automatic"
+    grip_shortcut: bool = True
+    recal_shortcut: bool = True
+    layout_shortcut: bool = True
+    direct_actions: dict[str, bool] = field(default_factory=dict)
     mouse_feedback: bool = True
     mouse_suppress_clicks: bool = True
     mouse_enabled: dict[str, bool] = field(default_factory=dict)
@@ -197,6 +205,8 @@ def load_config(path: Path | None = None) -> AppConfig:
         link.get("supervision_timeout_ms", cfg.supervision_timeout_ms)
     )
     cfg.stale_after_s = float(link.get("stale_after_s", cfg.stale_after_s))
+    cfg.idle_sleep_minutes = max(0, min(1440, int(link.get("idle_sleep_minutes", cfg.idle_sleep_minutes))))
+    cfg.idle_disconnect_minutes = max(0, min(1440, int(link.get("idle_disconnect_minutes", cfg.idle_disconnect_minutes))))
     cfg.dual_interval_ms = float(link.get("dual_interval_ms", cfg.dual_interval_ms))
     cfg.dle_tx_octets = int(link.get("dle_tx_octets", cfg.dle_tx_octets))
     cfg.dle_tx_time_us = int(link.get("dle_tx_time_us", cfg.dle_tx_time_us))
@@ -294,6 +304,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     cfg.dual_motion = motion if motion in {"left", "right"} else "right"
     cfg.layout_hotkey = str(players.get("hotkey", cfg.layout_hotkey)).strip()
     cfg.mode_hold_s = float(players.get("mode_hold_s", cfg.mode_hold_s))
+    cfg.direct_virtual = bool(players.get("direct_virtual", False))
     cfg.direct_local_shortcuts = bool(players.get("direct_local_shortcuts", cfg.direct_local_shortcuts))
     cfg.mode_hold_buttons = str(players.get("mode_hold_buttons", cfg.mode_hold_buttons)).lower()
     cfg.active_profile = str(players.get("profile", cfg.active_profile)).strip().lower()
@@ -325,6 +336,13 @@ def load_config(path: Path | None = None) -> AppConfig:
     cfg.mouse_combo = str(mouse.get("combo", cfg.mouse_combo))
     cfg.mouse_hold_s = float(mouse.get("hold_s", cfg.mouse_hold_s))
     cfg.mouse_shortcut = bool(mouse.get("shortcut", cfg.mouse_shortcut))
+    policy = mouse.get("policy", "automatic")
+    cfg.mouse_policy = policy if policy in ("automatic", "manual", "off") else "manual"
+    shortcuts = data.get("shortcuts", {})
+    for action in ("grip", "recal", "layout", "mouse"):
+        if action != "mouse":
+            setattr(cfg, action + "_shortcut", bool(shortcuts.get(action, True)))
+        cfg.direct_actions[action] = bool(shortcuts.get("direct_" + action, cfg.direct_local_shortcuts))
     cfg.mouse_feedback = bool(mouse.get("feedback", cfg.mouse_feedback))
     cfg.mouse_suppress_clicks = bool(mouse.get("suppress_clicks", cfg.mouse_suppress_clicks))
     enabled = mouse.get("enabled", {})
@@ -422,6 +440,8 @@ interval_fallbacks_ms = [{fallbacks}]
 latency = {cfg.latency}
 supervision_timeout_ms = {cfg.supervision_timeout_ms}
 stale_after_s = {cfg.stale_after_s}
+idle_sleep_minutes = {cfg.idle_sleep_minutes}
+idle_disconnect_minutes = {cfg.idle_disconnect_minutes}
 dual_interval_ms = {cfg.dual_interval_ms}
 dle_tx_octets = {cfg.dle_tx_octets}
 dle_tx_time_us = {cfg.dle_tx_time_us}
@@ -515,6 +535,7 @@ hotkey = "{cfg.layout_hotkey}"
 # Hold SL+SR on one Joy-Con this long to switch between dual and the saved profile.
 mode_hold_s = {cfg.mode_hold_s}
 mode_hold_buttons = "{cfg.mode_hold_buttons}"
+direct_virtual = {_toml_bool(cfg.direct_virtual)}
 direct_local_shortcuts = {_toml_bool(cfg.direct_local_shortcuts)}
 profile = "{cfg.active_profile}"
 
@@ -532,9 +553,19 @@ acceleration = {cfg.mouse_acceleration}
 target = "{cfg.mouse_target}"
 combo = "{cfg.mouse_combo}"
 hold_s = {cfg.mouse_hold_s}
+policy = "{cfg.mouse_policy}"
 shortcut = {_toml_bool(cfg.mouse_shortcut)}
 feedback = {_toml_bool(cfg.mouse_feedback)}
 suppress_clicks = {_toml_bool(cfg.mouse_suppress_clicks)}
+
+[shortcuts]
+grip = {_toml_bool(cfg.grip_shortcut)}
+layout = {_toml_bool(cfg.layout_shortcut)}
+recal = {_toml_bool(cfg.recal_shortcut)}
+direct_mouse = {_toml_bool(cfg.direct_actions.get("mouse", cfg.direct_local_shortcuts))}
+direct_grip = {_toml_bool(cfg.direct_actions.get("grip", cfg.direct_local_shortcuts))}
+direct_layout = {_toml_bool(cfg.direct_actions.get("layout", cfg.direct_local_shortcuts))}
+direct_recal = {_toml_bool(cfg.direct_actions.get("recal", cfg.direct_local_shortcuts))}
 
 [mouse.enabled]
 {mouse_on}

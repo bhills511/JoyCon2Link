@@ -167,6 +167,9 @@ class HidWatcher:
         if device.ident in self._skip_noted:
             return
         self._skip_noted.add(device.ident)
+        if device.ident.lower().startswith(("057e:2066:", "057e:2067:")):
+            self.hub.set_banner("USB Joy-Con detected. Steam Input may control the desktop. "
+                                "For wireless play, charge from a wall adapter or use a charge-only cable.")
         log.warning("HID skipped %s (%s): %s", device.ident, device.path, reason)
         self.hub.note(f"HID skipped {device.ident}: {reason}")
 

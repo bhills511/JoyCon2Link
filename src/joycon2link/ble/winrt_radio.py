@@ -187,6 +187,7 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
             if cfg.remembered.get(address) == model.value:
                 known[address] = model
             sessions.pop(address, None)
+            hub.take_link_release(address)
             retry_at[address] = loop.time() + (2.0 if failed else 0.0)
             seen_reasons.pop(address, None)
 
@@ -200,17 +201,20 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
 
     def start(numeric, address, model):
         pending.pop(address, None)
-        if not stop.is_set() and address not in sessions and not hub.link_paused(address):
+        if (
+            not stop.is_set() and address not in sessions and not hub.link_paused(address)
+            and hub.idle_reconnect_allowed(address)
+        ):
             sessions[address] = asyncio.create_task(run_hand(numeric, address, model))
 
     def discovered(numeric, address, info, details):
         if stop.is_set():
             return
-        if hub.link_paused(address):
-            hub.take_link_release(address)
-            log_decision(address, details, "released link; reconnect allowed")
         if address in sessions:
             log_decision(address, details, "session already scheduled")
+            return
+        hub.take_link_release(address)
+        if not hub.idle_reconnect_allowed(address, sync=bool(info and info.sync_advertisement)):
             return
         model = info.model if info else known.get(address)
         if model is None or (address not in known and cfg.require_sync and not info.sync_advertisement):
@@ -469,7 +473,6 @@ async def _session(
             nonlocal last_report
             if not accepting:
                 return
-            last_report = time.monotonic()
             data = _buffer_bytes(args.characteristic_value, data_reader)
             notify["count"] += 1
             notify["bytes"][len(data)] = notify["bytes"].get(len(data), 0) + 1
@@ -478,6 +481,7 @@ async def _session(
                 return
             try:
                 hub.on_report(address, data)
+                last_report = time.monotonic()
             except Exception as exc:
                 hub.note(f"report parse failed: {exc}")
 
@@ -555,6 +559,15 @@ async def _session(
             while not stop.is_set():
                 batch = hub.drain_feedback(address)
                 for kind, payload in batch:
+                    if kind == "led":
+                        from joycon2link.protocol.commands import player_leds
+                        writer = data_writer()
+                        writer.write_bytes(bytearray(player_leds(int(payload))))
+                        try:
+                            await asyncio.wait_for(command_char.write_value_async(writer.detach_buffer()), 1.0)
+                        except Exception as exc:
+                            log.info("winrt: %s LED write failed (%s)", address, exc)
+                        continue
                     if kind == "grip_enable":
                         writer = data_writer()
                         writer.write_bytes(bytearray(enable_grip_buttons()))

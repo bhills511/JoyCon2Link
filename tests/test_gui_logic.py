@@ -40,7 +40,7 @@ def test_settings_roundtrip(tmp_path):
 
 def test_shipped_toml_loads_tray_defaults():
     loaded = load_config()
-    assert loaded.close_to_tray is True
+    assert loaded.close_to_tray is False
     assert loaded.minimize_to_tray is True
     assert loaded.recal_hold_s == 2.0
     assert loaded.recal_buttons == "either"

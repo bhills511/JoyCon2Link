@@ -215,3 +215,46 @@ def test_single_joycon_can_rotate_and_a_pair_does_not():
     assert samples[0].accel != (0.0, 0.0, 0.0)
     del turned
     assert time.time() > 0
+
+
+def test_idle_sleep_wake_and_disconnect_are_per_hand():
+    hub = Hub(AppConfig())
+    now = [0.0]
+    hub.clock = lambda: now[0]
+    left, right = "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:01"
+    for address, model in ((left, Model.LEFT), (right, Model.RIGHT)):
+        hub.attach(address, model, interval_ms=7.5, latency=0,
+                   supervision_ms=2000, dle_tx_octets=251, mtu=247)
+        hub.on_report(address, _report(0))
+
+    now[0] = 299
+    hub.on_report(right, _report(int(Button.A)))
+    now[0] = 300
+    hub.poll_idle()
+    assert hub.controllers[left].idle_sleeping
+    assert not hub.controllers[left].has_input
+    assert not hub.controllers[right].idle_sleeping
+    hub.on_report(left, _report(0))
+    assert hub.controllers[left].idle_sleeping
+    hub.on_report(left, _report(int(Button.ZL)))
+    assert hub.controllers[left].has_input
+
+    now[0] = 900
+    hub.poll_idle()
+    assert hub.take_link_release(left)
+    assert not hub.idle_reconnect_allowed(left)
+    assert hub.idle_reconnect_allowed(left, sync=True)
+
+
+def test_idle_never_leaves_link_and_input_alone():
+    hub = Hub(AppConfig(idle_sleep_minutes=0, idle_disconnect_minutes=0))
+    now = [0.0]
+    hub.clock = lambda: now[0]
+    address = "aa:bb:cc:dd:ee:01"
+    hub.attach(address, Model.RIGHT, interval_ms=7.5, latency=0,
+               supervision_ms=2000, dle_tx_octets=251, mtu=247)
+    hub.on_report(address, _report(0))
+    now[0] = 3600
+    hub.poll_idle()
+    assert hub.controllers[address].has_input
+    assert not hub.link_paused(address)

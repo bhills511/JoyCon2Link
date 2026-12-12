@@ -26,8 +26,30 @@ def configure_logging(cfg: AppConfig) -> None:
         set_console_visible(True)
 
 
+class LayoutFeedback(asyncio.DatagramProtocol):
+    def __init__(self, hub):
+        self.hub = hub
+        self.last = -1.0
+
+    def datagram_received(self, data, addr):
+        if addr[0] != "127.0.0.1" or data not in (b"J2LF\x01\x00", b"J2LF\x01\x01"):
+            return
+        now = self.hub.clock()
+        if now - self.last < 0.15:
+            return
+        self.last = now
+        for info in self.hub.snapshot().controllers:
+            if not info["connected"] or info["model"] not in ("left", "right"):
+                continue
+            address = info["address"]
+            self.hub._feedback_one(address, "led", 15)
+            self.hub._feedback_one(address, "rumble", "mouse_toggle")
+            self.hub._feedback_one(address, "led", 3 if data[-1] and info["model"] == "right" else 1)
+
+
 async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
-    pads = VirtualPads(cfg.virtual, on_vibration=hub.apply_pad_rumble)
+    virtual = cfg.virtual if hub.direct is None or cfg.direct_virtual else "none"
+    pads = VirtualPads(virtual, on_vibration=hub.apply_pad_rumble)
     server: DsuServer | None = None
     if cfg.dsu_enable:
         server = DsuServer(cfg.dsu_host, cfg.dsu_port, server_id=0x4A43324C, on_rumble=hub.apply_rumble)
@@ -41,6 +63,13 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     # Windows Proactor loop starves Bumble's USB thread callbacks.
     wake = asyncio.Event()
     loop = asyncio.get_running_loop()
+    feedback = None
+    if hub.direct is not None:
+        try:
+            feedback, _ = await loop.create_datagram_endpoint(
+                lambda: LayoutFeedback(hub), local_addr=("127.0.0.1", 26772))
+        except OSError as exc:
+            log.warning("Layout feedback unavailable: %s", exc)
     hub.on_output = lambda: loop.call_soon_threadsafe(wake.set)
 
     pushed = {"slots": 0}
@@ -80,7 +109,14 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 log.exception("output pump failed: %s", exc)
                 await asyncio.sleep(0.05)
 
+    async def poll_idle() -> None:
+        while not stop.is_set():
+            await asyncio.sleep(0.5)
+            hub.poll_idle()
+
+    idle_task = asyncio.create_task(poll_idle())
     pump_task = asyncio.create_task(pump())
+    pump_task.add_done_callback(lambda _: idle_task.cancel())
 
     def report_pump(task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception() is not None:
@@ -118,6 +154,7 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                         return
                     log.exception("Auto: dedicated adapter unavailable")
                     hub.note("Auto: dedicated adapter did not start. Trying Windows Bluetooth.")
+        hub.dedicated = False
         if cfg.backend in {"auto", "winrt"}:
             from joycon2link.ble.winrt_radio import run_winrt_radio
 
@@ -137,9 +174,14 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     try:
         await radio()
     finally:
+        if feedback is not None:
+            feedback.close()
         watcher.stop()
         stop.set()
         pump_task.cancel()
+        idle_task.cancel()
+        await asyncio.gather(pump_task, idle_task, return_exceptions=True)
+        hub.release_mouse_buttons()
         pads.close()
         if server is not None:
             server.close()
@@ -208,6 +250,19 @@ def run(argv: list[str] | None = None) -> int:
         print(format_usb_listing())
         return 0
 
+    if sys.platform == "win32":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.restype = ctypes.c_void_p
+        kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        # Process lifetime. Windows releases the handle even on a crash.
+        handle = kernel.CreateMutexW(None, False, r"Local\JoyCon2Link.Radio")
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if ctypes.get_last_error() == 183:
+            ctypes.windll.user32.MessageBoxW(None, "JoyCon2Link is already running. Open it from the system tray.",
+                                            "JoyCon2Link", 0x40)
+            return 0
     hub = Hub(cfg)
 
     def start_direct_output() -> None:
@@ -279,4 +334,6 @@ def run(argv: list[str] | None = None) -> int:
         stop.set()
         return 1
     stop.set()
+    if worker.is_alive():
+        worker.join(timeout=6.0)
     return 0

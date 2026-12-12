@@ -107,6 +107,9 @@ class LiveController:
     last_triggers: tuple[float, float] = (0.0, 0.0)
     last_touches: tuple = ()
     has_input: bool = False
+    last_activity: float | None = None
+    idle_sleeping: bool = False
+    idle_mouse_position: tuple[int, int] | None = None
     product_name: str = ""
     dsu_slot: int | None = None
     motion_available: bool | None = None
@@ -115,6 +118,9 @@ class LiveController:
     # Motion before the wheel steering permutation, for the setup wizard.
     wheel_motion: MotionSample | None = None
     mouse_tracker: MouseTracker = field(default_factory=MouseTracker)
+    grip_switch: ModeGesture = field(default_factory=ModeGesture)
+    auto_requested: bool = False
+    mouse_override: bool | None = None
     mouse_switch: MouseSwitch = field(default_factory=MouseSwitch)
     mouse_clicks: ClickState = field(default_factory=ClickState)
     mouse_pointer: PointerAccumulator = field(default_factory=PointerAccumulator)
@@ -151,6 +157,7 @@ class Hub:
         self._zl_state: dict[str, tuple[bool, bool]] = {}
         self._cadence_last: dict[str, float] = {}
         self._paused_links: set[str] = set()
+        self._idle_disconnected: set[str] = set()
         self.controllers: dict[str, LiveController] = {}
         self.hold = HoldExtender(cfg.min_hold_ms / 1000.0)
         self.pad = PadState()
@@ -207,6 +214,7 @@ class Hub:
 
         with self._lock:
             self.pair_generation += 1
+            self._idle_disconnected.clear()
         self.note("Pairing: hold SYNC on the Joy-Con until its LED starts searching.")
         self.set_banner("Hold SYNC on the Joy-Con until its LED starts searching.")
 
@@ -227,8 +235,17 @@ class Hub:
         if event.announce or event.rumble or event.blink is not None or event.restore_leds:
             self._publish(moment)
 
-    def local_shortcuts_enabled(self) -> bool:
-        return self.direct is None or self.cfg.direct_local_shortcuts
+    def local_shortcuts_enabled(self, action: str = "layout") -> bool:
+        if self.direct is not None:
+            return self.cfg.direct_actions.get(action, self.cfg.direct_local_shortcuts)
+        return getattr(self.cfg, action + "_shortcut")
+
+    def _mouse_active(self, live: LiveController) -> bool:
+        if self.cfg.mouse_policy == "off":
+            return False
+        if live.auto_requested and self.cfg.mouse_policy == "automatic" and self.cfg.mouse_target == "game":
+            return live.mouse_override is not False
+        return bool(self.cfg.mouse_enabled.get(live.address.lower(), False))
 
     def _applied_mode(self, live: LiveController) -> str:
         """Sideways is a Joy-Con grip. Other pads ignore saved [modes] entries."""
@@ -580,6 +597,41 @@ class Hub:
                 "%s cadence %.1f ms / %.0f Hz over %d reports", address, gap_ms, rate, count
             )
 
+    def poll_idle(self) -> None:
+        now = self.clock()
+        slept = []
+        with self._lock:
+            for live in self.controllers.values():
+                if not live.connected or live.source != "ble" or live.last_activity is None:
+                    continue
+                elapsed = now - live.last_activity
+                disconnect = self.cfg.idle_disconnect_minutes
+                sleep = self.cfg.idle_sleep_minutes
+                if disconnect and elapsed >= disconnect * 60:
+                    if not self.link_paused(live.address):
+                        self._idle_disconnected.add(canonical_key(live.address))
+                        self.release_link(live.address)
+                elif sleep and elapsed >= sleep * 60 and not live.idle_sleeping:
+                    live.idle_sleeping = True
+                    live.has_input = False
+                    live.mouse_held.clear()
+                    released, _ = live.mouse_clicks.edges(set(), {})
+                    slept.append((live.address, released))
+        for address, released in slept:
+            if self.mouse_sink is not None:
+                for name, down in released.items():
+                    self.mouse_sink.button(name, down)
+            self.note(f"{address}: idle sleep")
+        if slept:
+            self._publish(now)
+
+    def idle_reconnect_allowed(self, address: str, *, sync: bool = False) -> bool:
+        key = canonical_key(address)
+        with self._lock:
+            if sync:
+                self._idle_disconnected.discard(key)
+            return key not in self._idle_disconnected
+
     def link_paused(self, address: str) -> bool:
         """Reconnect is always allowed; this only reports a release in flight."""
 
@@ -599,15 +651,34 @@ class Hub:
         with self._lock:
             return address in self._paused_links and (self._paused_links.discard(address) or True)
 
+    def release_mouse_buttons(self, address: str | None = None) -> None:
+        with self._lock:
+            for live in self.controllers.values():
+                if address is not None and live.address != address:
+                    continue
+                live.mouse_held.clear()
+                released, _ = live.mouse_clicks.edges(set(), {})
+                if self.mouse_sink is not None:
+                    for name, down in released.items():
+                        self.mouse_sink.button(name, down)
+
     def detach(self, address: str, reason: str) -> None:
+        self.release_mouse_buttons(address)
         with self._lock:
             live = self.controllers.get(address)
             if live is None:
                 return
             if self.direct is not None and live.connected and live.model in (Model.LEFT, Model.RIGHT):
                 self.direct.send(int(live.model is Model.RIGHT), connected=False)
+            live.auto_requested = False
+            live.mouse_override = None
+            live.grip_switch.reset()
+            live.mouse_switch = MouseSwitch()
             live.connected = False
             live.has_input = False
+            live.last_activity = None
+            live.idle_sleeping = False
+            live.idle_mouse_position = None
             live.dsu_slot = None
             live.last_buttons = 0
             live.grip_report_state = None
@@ -643,10 +714,13 @@ class Hub:
                         self._feedback_one(address, "grip_enable", None)
             live.timing.push(host_time, report.counter)
             live.last_buttons = int(report.buttons)
-            switch = live.model in (Model.LEFT, Model.RIGHT) and self.mode_gesture.feed(
-                int(report.buttons) if self.local_shortcuts_enabled() else 0, host_time
+            live.grip_switch.hold_s = self.mode_gesture.hold_s
+            live.grip_switch.buttons = self.cfg.mode_hold_buttons
+            collision = (self.direct is not None and self.local_shortcuts_enabled("mouse") and self.cfg.mouse_policy != "off"
+                         and self.cfg.mouse_combo.lower() == self.cfg.mode_hold_buttons.lower())
+            switch = live.model in (Model.LEFT, Model.RIGHT) and live.grip_switch.feed(
+                int(report.buttons) if self.local_shortcuts_enabled("grip") and not collision else 0, host_time
             )
-            live.has_input = True
             live.battery_mv = report.battery_mv
             live.charging_state = report.charging_state
             live.raw_sticks = (report.left_stick, report.right_stick)
@@ -663,6 +737,31 @@ class Hub:
                 live.last_left = _with_invert(self.cfg, address, "left", live.last_left)
             if report.right_stick is not None and live.model is not Model.LEFT:
                 live.last_right = _with_invert(self.cfg, address, "right", live.last_right)
+            mouse_moving = False
+            if report.mouse is not None:
+                position = (report.mouse.x, report.mouse.y)
+                previous = live.idle_mouse_position
+                live.idle_mouse_position = position
+                if previous is not None and not report.mouse.lifted:
+                    mouse_moving = any(
+                        abs((value - old + 32768) % 65536 - 32768) > 1
+                        for value, old in zip(position, previous)
+                    )
+            moving = (
+                bool(live.last_buttons)
+                or max(map(abs, (*live.last_left, *live.last_right))) > 0.12
+                or (report.gyro is not None and
+                    max(map(abs, report.gyro)) * self._motion.gyro_dps_per_lsb > 8.0)
+                or mouse_moving
+            )
+            if moving or live.last_activity is None:
+                live.last_activity = self.clock()
+                live.idle_sleeping = False
+            if live.idle_sleeping:
+                if self.direct is not None and live.model in (Model.LEFT, Model.RIGHT):
+                    self.direct.send(int(live.model is Model.RIGHT))
+                return
+            live.has_input = True
             if self.direct is not None and live.model in (Model.LEFT, Model.RIGHT):
                 right = live.model is Model.RIGHT
                 self.direct.send(
@@ -708,9 +807,15 @@ class Hub:
     def set_mouse_enabled(self, address: str, enabled: bool) -> None:
         released = {}
         with self._lock:
-            changed = bool(self.cfg.mouse_enabled.get(address.lower(), False)) != enabled
-            self.cfg.mouse_enabled[address.lower()] = enabled
             live = self.controllers.get(address)
+            if self.cfg.mouse_policy == "off":
+                return
+            changed = (self._mouse_active(live) if live else False) != enabled
+            temporary = live is not None and live.auto_requested and self.cfg.mouse_policy == "automatic"
+            if temporary:
+                live.mouse_override = enabled
+            else:
+                self.cfg.mouse_enabled[address.lower()] = enabled
             if live is not None:
                 live.mouse_switch.active = enabled
                 if not enabled:
@@ -723,7 +828,7 @@ class Hub:
         if changed and self.cfg.mouse_feedback and live is not None and live.connected:
             self._feedback_one(address, "rumble", "mouse_toggle")
         path = self.cfg.config_path
-        if path is not None:
+        if path is not None and not temporary:
             save_config(path, self.cfg)
         self.note(f"{address} mouse mode {'on' if enabled else 'off'}")
 
@@ -747,18 +852,43 @@ class Hub:
                 return
             names = set(_button_names(live.last_buttons))
             live.mouse_switch.hold_s = self.cfg.mouse_hold_s
-            live.mouse_switch.active = bool(self.cfg.mouse_enabled.get(address.lower(), False))
+            request = getattr(self.direct, "requested", None)
+            auto = (self.cfg.mouse_policy == "automatic" and self.cfg.mouse_target == "game"
+                    and live.model in (Model.LEFT, Model.RIGHT) and request is not None
+                    and request(int(live.model is Model.RIGHT)) is True)
+            if auto != live.auto_requested:
+                previous = self._mouse_active(live)
+                live.auto_requested = auto
+                live.mouse_override = None
+                log.info("%s Direct game mouse requested=%s", live.model.label, auto)
+                if previous != self._mouse_active(live) and self.cfg.mouse_feedback:
+                    self._feedback_one(address, "rumble", "mouse_toggle")
+            live.mouse_switch.active = self._mouse_active(live)
             toggle = live.mouse_switch.update(
-                now, self.local_shortcuts_enabled() and self.cfg.mouse_shortcut
+                now, self.local_shortcuts_enabled("mouse") and self.cfg.mouse_policy != "off"
+                and not (self.direct is None and self.local_shortcuts_enabled("grip")
+                         and self.cfg.mouse_combo == self.cfg.mode_hold_buttons)
                 and combo_held(names, self.cfg.mouse_combo)
             )
             enabled = live.mouse_switch.active
         if toggle:
             self.set_mouse_enabled(address, enabled)
         with self._lock:
-            enabled = bool(self.cfg.mouse_enabled.get(address.lower(), False))
+            enabled = self._mouse_active(live)
             delta = live.mouse_tracker.push(sample)
             live.last_mouse = None if delta is None else (delta.dx, delta.dy, delta.lifted, delta.lod)
+            if (
+                self.direct is not None and self.cfg.mouse_target == "game"
+                and enabled and live.model in (Model.LEFT, Model.RIGHT)
+            ):
+                live.mouse_held.clear()
+                if sample is None:
+                    return
+                self.direct.send_optical(
+                    int(live.model is Model.RIGHT), sample.x, sample.y,
+                    on_surface=not sample.lifted,
+                )
+                return
             mapping = DEFAULT_CLICK_MAP.get(live.model.value, {})
             lifted = delta is not None and delta.lifted
             # The mask lives in mouse_held and is applied when the pad is read,
@@ -816,7 +946,7 @@ class Hub:
                     c_down = True
                 if live.raw_gyro_dps is not None and live.wire_accel is not None:
                     samples[live.address] = (live.raw_gyro_dps, live.wire_accel)
-        shortcuts_enabled = self.local_shortcuts_enabled()
+        shortcuts_enabled = self.local_shortcuts_enabled("recal")
         return self._gesture_ready().update(
             now, capture and shortcuts_enabled, c_down and shortcuts_enabled, samples
         )
@@ -1471,6 +1601,7 @@ class Hub:
                         "connected": live.connected,
                         "pc_link": live.source in {"ble", "winrt"},
                         "link_paused": False,
+                        "idle_sleeping": live.idle_sleeping,
                         "interval_ms": live.interval_ms,
                         "latency": live.latency,
                         "supervision_ms": live.supervision_ms,
@@ -1494,7 +1625,9 @@ class Hub:
                         "buttons_down": _button_names(live.last_buttons),
                         "motion": _motion_dict(live.last_motion),
                         "mouse": live.last_mouse,
-                        "mouse_enabled": bool(self.cfg.mouse_enabled.get(live.address.lower(), False)),
+                        "mouse_enabled": self._mouse_active(live),
+                        "mouse_auto": live.auto_requested,
+                        "mouse_available": self.cfg.mouse_policy != "off",
                         "source": live.source,
                         "kind": live.kind,
                         "hid_path": live.hid_path,

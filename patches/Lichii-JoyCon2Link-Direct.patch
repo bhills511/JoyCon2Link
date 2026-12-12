@@ -1,4 +1,5 @@
 diff --git a/src/common/input.h b/src/common/input.h
+index dc7d8df..903e1d1 100644
 --- a/src/common/input.h
 +++ b/src/common/input.h
 @@ -307,6 +307,10 @@ enum class ButtonNames {
@@ -12,7 +13,118 @@ diff --git a/src/common/input.h b/src/common/input.h
  };
  
  // Callback data consisting of an input type and the equivalent data status
+diff --git a/src/common/joycon2link_optical.h b/src/common/joycon2link_optical.h
+new file mode 100644
+index 0000000..865aa35
+--- /dev/null
++++ b/src/common/joycon2link_optical.h
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <array>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++#include <optional>
++#include <span>
++
++namespace Common::JoyCon2LinkOptical {
++
++using Clock = std::chrono::steady_clock;
++
++struct Sample {
++    std::uint16_t x{};
++    std::uint16_t y{};
++    bool on_surface{};
++    Clock::time_point received{};
++    std::uint64_t sequence{};
++};
++
++inline std::mutex mutex;
++inline std::array<std::deque<Sample>, 2> samples;
++inline std::uint64_t serial{};
++inline std::array<Clock::time_point, 2> requested{};
++
++// A short lease covers both mouse services and expires on stop, focus loss or exit.
++inline void Request(std::size_t side) {
++    std::scoped_lock lock{mutex};
++    requested[side] = Clock::now() + std::chrono::milliseconds{160};
++}
++
++inline std::uint8_t Requested() {
++    std::scoped_lock lock{mutex};
++    const auto now = Clock::now();
++    return static_cast<std::uint8_t>((requested[0] > now ? 1 : 0) | (requested[1] > now ? 2 : 0));
++}
++
++inline int Delta(std::uint16_t previous, std::uint16_t current) {
++    const auto wrapped = static_cast<std::uint16_t>(current - previous);
++    return wrapped >= 0x8000u ? static_cast<int>(wrapped) - 0x10000 : wrapped;
++}
++
++inline bool Receive(std::span<const std::uint8_t> packet) {
++    if (packet.size() != 12 || packet[0] != 'J' || packet[1] != '2' || packet[2] != 'L' ||
++        packet[3] != 'M' || packet[4] != 1 || packet[5] >= samples.size() ||
++        packet[6] > 1 || packet[7] != 0) {
++        return false;
++    }
++    const auto word = [&](std::size_t offset) {
++        return static_cast<std::uint16_t>(packet[offset] | (packet[offset + 1] << 8));
++    };
++    std::scoped_lock lock{mutex};
++    auto& history = samples[packet[5]];
++    if (history.size() == 16) {
++        history.pop_front();
++    }
++    history.push_back({word(8), word(10), packet[6] != 0, Clock::now(), ++serial});
++    return true;
++}
++
++inline void Clear(std::size_t side) {
++    std::scoped_lock lock{mutex};
++    samples[side].clear();
++}
++
++// Independent cursors prevent one guest session draining another. Coalesce motion
++// within a stroke, preserving the final position before each lift and the next landing.
++inline std::optional<Sample> Read(std::size_t side, std::uint64_t* cursor = nullptr) {
++    std::scoped_lock lock{mutex};
++    const auto& history = samples[side];
++    const auto now = Clock::now();
++    if (history.empty() || now - history.back().received >= std::chrono::milliseconds{100}) {
++        if (cursor) {
++            *cursor = 0;
++        }
++        return std::nullopt;
++    }
++    if (!cursor) {
++        return history.back();
++    }
++    const Sample* next = nullptr;
++    if (*cursor) {
++        for (const auto& sample : history) {
++            if (sample.sequence <= *cursor || now - sample.received > std::chrono::milliseconds{32}) {
++                continue;
++            }
++            if (next && next->on_surface != sample.on_surface) {
++                break;
++            }
++            next = &sample;
++        }
++    }
++    if (!next) {
++        next = &history.back();
++    }
++    *cursor = next->sequence;
++    return *next;
++}
++
++} // namespace Common::JoyCon2LinkOptical
 diff --git a/src/common/settings.h b/src/common/settings.h
+index 22aafd3..6a51ee4 100644
 --- a/src/common/settings.h
 +++ b/src/common/settings.h
 @@ -976,6 +976,8 @@ struct Values {
@@ -24,7 +136,79 @@ diff --git a/src/common/settings.h b/src/common/settings.h
      Setting<bool> enable_procon_driver{linkage, false, "enable_procon_driver", Category::Controls};
  
      SwitchableSetting<bool> vibration_enabled{linkage, true, "vibration_enabled",
+diff --git a/src/core/hle/service/hid/hid_server.cpp b/src/core/hle/service/hid/hid_server.cpp
+index 1e8f7ec..15cb7d1 100644
+--- a/src/core/hle/service/hid/hid_server.cpp
++++ b/src/core/hle/service/hid/hid_server.cpp
+@@ -3,6 +3,7 @@
+ 
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++#include <atomic>
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+@@ -95,7 +96,7 @@ IHidServer::IHidServer(Core::System& system_, std::shared_ptr<ResourceManager> r
+         {83, C<&IHidServer::IsFirmwareUpdateAvailableForSixAxisSensor>, "IsFirmwareUpdateAvailableForSixAxisSensor"},
+         {84, C<&IHidServer::EnableSixAxisSensorUnalteredPassthrough>, "EnableSixAxisSensorUnalteredPassthrough"},
+         {85, C<&IHidServer::IsSixAxisSensorUnalteredPassthroughEnabled>, "IsSixAxisSensorUnalteredPassthroughEnabled"},
+-        {86, &IHidServer::StubReplyZeroed, "StoreSixAxisSensorCalibrationParameter"},
++        {86, &IHidServer::TraceImuCommand, "StoreSixAxisSensorCalibrationParameter"},
+         {87, C<&IHidServer::LoadSixAxisSensorCalibrationParameter>, "LoadSixAxisSensorCalibrationParameter"},
+         {88, C<&IHidServer::GetSixAxisSensorIcInformation>, "GetSixAxisSensorIcInformation"},
+         {89, C<&IHidServer::ResetIsSixAxisSensorDeviceNewlyAssigned>, "ResetIsSixAxisSensorDeviceNewlyAssigned"},
+@@ -163,11 +164,11 @@ IHidServer::IHidServer(Core::System& system_, std::shared_ptr<ResourceManager> r
+         {310, C<&IHidServer::ResetSevenSixAxisSensorTimestamp>, "ResetSevenSixAxisSensorTimestamp"},
+         {311, &IHidServer::StubReplyZeroed, "Unknown311"},
+         {312, &IHidServer::StubReplyZeroed, "Unknown312"},
+-        {320, &IHidServer::StubReplyZeroed, "EnableNpadImu"}, //21.0.0+
+-        {321, &IHidServer::StubReplyZeroed, "DisableNpadImu"}, //21.0.0+
+-        {322, &IHidServer::StubReplyZeroed, "Unknown322"},
+-        {323, &IHidServer::StubReplyZeroed, "Unknown323"},
+-        {324, &IHidServer::StubReplyZeroed, "Unknown324"},
++        {320, &IHidServer::TraceImuCommand, "EnableNpadImu"}, //21.0.0+
++        {321, &IHidServer::TraceImuCommand, "DisableNpadImu"}, //21.0.0+
++        {322, &IHidServer::TraceImuCommand, "Unknown322"},
++        {323, &IHidServer::TraceImuCommand, "Unknown323"},
++        {324, &IHidServer::TraceImuCommand, "Unknown324"},
+         {400, C<&IHidServer::IsUsbFullKeyControllerEnabled>, "IsUsbFullKeyControllerEnabled"},
+         {401, &IHidServer::StubReplyZeroed, "EnableUsbFullKeyController"},
+         {402, &IHidServer::StubReplyZeroed, "IsUsbFullKeyControllerConnected"},
+@@ -434,6 +435,19 @@ Result IHidServer::DeactivateSixAxisSensor(u32 joy_xpad_id) {
+     R_SUCCEED();
+ }
+ 
++void IHidServer::TraceImuCommand(HLERequestContext& ctx) {
++    const u32 command = ctx.GetCommand();
++    const u32 bit = 1u << (command == 86 ? 0u : command - 319u);
++    static std::atomic<u32> seen{};
++    if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
++        LOG_WARNING(Service_HID,
++                    "Motion preview: HID command {} read={} bytes write={} bytes",
++                    command, ctx.CanReadBuffer() ? ctx.GetReadBufferSize() : 0,
++                    ctx.CanWriteBuffer() ? ctx.GetWriteBufferSize() : 0);
++    }
++    StubReplyZeroed(ctx);
++}
++
+ Result IHidServer::GetSixAxisSensorLifoHandle(
+     OutCopyHandle<Kernel::KSharedMemory> out_shared_memory_handle, u32 joy_xpad_id) {
+     LOG_DEBUG(Service_HID, "called, joy_xpad_id={}", joy_xpad_id);
+diff --git a/src/core/hle/service/hid/hid_server.h b/src/core/hle/service/hid/hid_server.h
+index d042189..bee5157 100644
+--- a/src/core/hle/service/hid/hid_server.h
++++ b/src/core/hle/service/hid/hid_server.h
+@@ -53,6 +53,8 @@ private:
+     Result GetJoyXpadIds(Out<s64> out_basic_xpad_id_count);
+     Result ActivateSixAxisSensor(u32 joy_xpad_id);
+     Result DeactivateSixAxisSensor(u32 joy_xpad_id);
++    void TraceImuCommand(HLERequestContext& ctx);
++
+     Result GetSixAxisSensorLifoHandle(OutCopyHandle<Kernel::KSharedMemory> out_shared_memory_handle,
+                                       u32 joy_xpad_id);
+     Result ActivateJoySixAxisSensor(u32 joy_xpad_id);
 diff --git a/src/hid_core/frontend/emulated_controller.cpp b/src/hid_core/frontend/emulated_controller.cpp
+index 2dab3c0..ff14cae 100644
 --- a/src/hid_core/frontend/emulated_controller.cpp
 +++ b/src/hid_core/frontend/emulated_controller.cpp
 @@ -669,7 +669,7 @@ void EmulatedController::DisableConfiguration() {
@@ -70,9 +254,10 @@ diff --git a/src/hid_core/frontend/emulated_controller.cpp b/src/hid_core/fronte
      auto trigger_guard = SCOPE_GUARD {
          TriggerOnChange(ControllerTriggerType::Type, !is_configuring);
 diff --git a/src/hid_core/frontend/emulated_controller.h b/src/hid_core/frontend/emulated_controller.h
+index b7f237a..86710e7 100644
 --- a/src/hid_core/frontend/emulated_controller.h
 +++ b/src/hid_core/frontend/emulated_controller.h
-@@ -215,6 +215,8 @@ class EmulatedController {
+@@ -215,6 +215,8 @@ public:
  
      /// Sets the NpadStyleIndex for this controller
      void SetNpadStyleIndex(NpadStyleIndex npad_type_);
@@ -81,7 +266,7 @@ diff --git a/src/hid_core/frontend/emulated_controller.h b/src/hid_core/frontend
  
      /**
       * Gets the NpadStyleIndex for this controller
-@@ -654,6 +656,8 @@ class EmulatedController {
+@@ -654,6 +656,8 @@ private:
      /// before any other lock of the controller or of an input engine. A controller callback must
      /// not load input: it would wait on this lock while its own loader holds it.
      std::mutex load_mutex;
@@ -90,7 +275,198 @@ diff --git a/src/hid_core/frontend/emulated_controller.h b/src/hid_core/frontend
      /// Guards which devices motion_devices and output_devices hold (not the devices' state), for
      /// the threads that call them. Never held while a device is called or destroyed.
      mutable std::mutex device_mutex;
+diff --git a/src/hid_core/resources/mouse/jcms.cpp b/src/hid_core/resources/mouse/jcms.cpp
+index 9d2a0a4..1d1b3a0 100644
+--- a/src/hid_core/resources/mouse/jcms.cpp
++++ b/src/hid_core/resources/mouse/jcms.cpp
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <limits>
+ 
++#include "common/joycon2link_optical.h"
+ #include "common/logging.h"
+ #include "common/settings.h"
+ #include "core/core.h"
+@@ -224,6 +225,9 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
+     const auto both_hands_button = GetJcmsBothHandsButton();
+     const bool both_hands = active && IsJcmsBothHandsHeld(buttons, both_hands_button);
+     const bool other_contact = active && buttons.middle != 0;
++    if (active && p1_started[static_cast<std::size_t>(session.hand)]) {
++        Common::JoyCon2LinkOptical::Request(static_cast<std::size_t>(session.hand));
++    }
+     const bool relative = active && (width <= 0 || height <= 0);
+     const bool relative_changed = relative != session.relative;
+     const auto motion_total = hid_core.GetJoycon2MotionTotal();
+@@ -260,9 +264,37 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
+         auto inputs = session.desktop.Sample(devices->GetMousePosition(), pair_active, active,
+                                              other_contact, session.hand, width > 0 ? width : 1920,
+                                              height > 0 ? height : 1080, both_hands, motion);
++        std::array<bool, JcmsHandCount> physical_optical{};
+         for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
+-            if (lifted[hand]) {
+-                inputs[0][hand].on_surface = false;
++            auto& input = inputs[0][hand];
++            auto& previous = session.optical_position[hand];
++            const auto optical = active && p1_started[hand]
++                                     ? Common::JoyCon2LinkOptical::Read(hand, &session.optical_cursor[hand])
++                                     : std::nullopt;
++            if (optical) {
++                physical_optical[hand] = true;
++                if (!previous && optical->on_surface && !session.logged_optical[hand]) {
++                    LOG_INFO(Service_HID, "JCMS physical optical input active for hand={}", hand);
++                    session.logged_optical[hand] = true;
++                }
++                input = {.connected = pair_active, .on_surface = optical->on_surface};
++                if (optical->on_surface && previous) {
++                    input.dx = Common::JoyCon2LinkOptical::Delta((*previous)[0], optical->x);
++                    input.dy = Common::JoyCon2LinkOptical::Delta((*previous)[1], optical->y);
++                }
++                if (optical->on_surface != previous.has_value()) {
++                    LOG_DEBUG(Service_HID, "JCMS hand={} surface={} sequence={}", hand,
++                              optical->on_surface, optical->sequence);
++                }
++                previous = optical->on_surface
++                               ? std::optional{std::array{optical->x, optical->y}}
++                               : std::nullopt;
++            } else {
++                session.optical_cursor[hand] = 0;
++                previous.reset();
++                if (lifted[hand]) {
++                    input.on_surface = false;
++                }
+             }
+         }
+         if (lift_changed && (lifted[0] || lifted[1]) && !session.logged_lift) {
+@@ -280,7 +312,8 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
+         }
+         session.placed = 0;
+         for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
+-            if (p1_started[hand] && inputs[0][hand].on_surface) {
++            // Only the desktop fallback needs a synthetic placed pose.
++            if (p1_started[hand] && inputs[0][hand].on_surface && !physical_optical[hand]) {
+                 session.placed |= static_cast<u8>(1u << hand);
+             }
+         }
+diff --git a/src/hid_core/resources/mouse/jcms.h b/src/hid_core/resources/mouse/jcms.h
+index 177cce7..1052e72 100644
+--- a/src/hid_core/resources/mouse/jcms.h
++++ b/src/hid_core/resources/mouse/jcms.h
+@@ -253,6 +253,7 @@ private:
+         std::array<s64, 2> motion_seen{};
+         std::array<JcmsLiftDetector, JcmsHandCount> lift_detectors{};
+         std::array<bool, JcmsHandCount> lifted{};
++        std::array<std::optional<std::array<u16, 2>>, JcmsHandCount> optical_position{};
+         bool logged_lift{};
+         std::optional<s64> paired_contact_since_ns;
+         bool logged_paired_hold{};
+@@ -260,6 +261,8 @@ private:
+         u8 placed{};
+         std::array<bool, JcmsHandCount> logged_sample{};
+         std::array<bool, JcmsHandCount> logged_contact{};
++        std::array<u64, JcmsHandCount> optical_cursor{};
++        std::array<bool, JcmsHandCount> logged_optical{};
+     };
+ 
+     void PublishHostState();
+diff --git a/src/hid_core/resources/mouse/nmouse.cpp b/src/hid_core/resources/mouse/nmouse.cpp
+index d904792..768fadd 100644
+--- a/src/hid_core/resources/mouse/nmouse.cpp
++++ b/src/hid_core/resources/mouse/nmouse.cpp
+@@ -8,6 +8,7 @@
+ #include <cstring>
+ #include <vector>
+ 
++#include "common/joycon2link_optical.h"
+ #include "common/logging.h"
+ #include "common/settings.h"
+ #include "core/core.h"
+@@ -80,6 +81,12 @@ void NmouseWire::Pointer::SetPosition(s32 x, s32 y) {
+     host_position.reset();
+ }
+ 
++void NmouseWire::Pointer::MoveRelative(s32 dx, s32 dy) {
++    const auto position = guest_position.value_or(
++        last.attributes ? std::array{last.x, last.y} : std::array{width / 2, height / 2});
++    SetPosition(position[0] + dx, position[1] + dy);
++}
++
+ NmouseWire::DeviceState NmouseWire::Pointer::Sample(f32 x, f32 y, bool primary, bool secondary,
+                                                    bool enabled) {
+     DeviceState state{};
+@@ -115,6 +122,7 @@ struct Nmouse::Session {
+     std::array<NmouseWire::DeviceLifo, 2> lifos{};
+     bool use_left;
+     s64 last_update_ns{};
++    std::optional<std::array<u16, 2>> optical_position;
+     bool logged_position_request{};
+     bool logged_active{};
+     bool logged_movement{};
+@@ -228,7 +236,13 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+     auto& session = *it->second;
+     const auto now_ns = hid_core.kernel.System().CoreTiming().GetGlobalTimeNs().count();
+     const bool host_active = hid_core.IsNmouseHostActive();
+-    const bool enabled = pair_active && host_active;
++    if (pair_active && host_active) {
++        Common::JoyCon2LinkOptical::Request(session.use_left ? 0 : 1);
++    }
++    const auto optical = pair_active && host_active
++                             ? Common::JoyCon2LinkOptical::Read(session.use_left ? 0 : 1)
++                             : std::nullopt;
++    const bool enabled = pair_active && host_active && (!optical || optical->on_surface);
+     const auto* devices = hid_core.GetEmulatedDevices();
+     const auto buttons = devices->GetMouseButtons();
+     const bool right_click =
+@@ -237,7 +251,7 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+         NmouseWire::GetNpadButtons(buttons.left != 0, right_click, session.use_left);
+     const auto physical_buttons =
+         enabled ? hid_core.GetEmulatedControllerByIndex(0)->GetNpadButtons().raw : NpadButton::None;
+-    const auto pad_buttons = mouse_pad_buttons | physical_buttons;
++    const auto pad_buttons = optical ? physical_buttons : mouse_pad_buttons | physical_buttons;
+     const bool primary = True(pad_buttons & NmouseWire::GetNpadButtons(true, false, session.use_left));
+     const bool secondary =
+         True(pad_buttons & NmouseWire::GetNpadButtons(false, true, session.use_left));
+@@ -245,10 +259,24 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+     if (now_ns - session.last_update_ns >= 8'000'000 ||
+         enabled != (session.pointer.last.attributes != 0) ||
+         (enabled && pointer_buttons != session.pointer.last.buttons)) {
+-        const auto position = devices->GetMousePosition();
+         const auto previous = session.pointer.last;
+-        const auto sample =
+-            session.pointer.Sample(position.x, position.y, primary, secondary, enabled);
++        if (optical && enabled) {
++            const std::array position{optical->x, optical->y};
++            s32 dx = 0;
++            s32 dy = 0;
++            if (session.optical_position) {
++                dx = Common::JoyCon2LinkOptical::Delta((*session.optical_position)[0], position[0]);
++                dy = Common::JoyCon2LinkOptical::Delta((*session.optical_position)[1], position[1]);
++            }
++            session.pointer.MoveRelative(dx, dy);
++            session.optical_position = position;
++        } else {
++            session.optical_position.reset();
++        }
++        const auto position = devices->GetMousePosition();
++        const auto sample = session.pointer.Sample(optical ? 0.0f : position.x,
++                                                   optical ? 0.0f : position.y,
++                                                   primary, secondary, enabled);
+         session.last_update_ns = now_ns;
+         for (std::size_t index = 0; index < session.lifos.size(); ++index) {
+             auto& lifo = session.lifos[index];
+diff --git a/src/hid_core/resources/mouse/nmouse.h b/src/hid_core/resources/mouse/nmouse.h
+index 5e9eed6..0a97006 100644
+--- a/src/hid_core/resources/mouse/nmouse.h
++++ b/src/hid_core/resources/mouse/nmouse.h
+@@ -86,6 +86,7 @@ struct Pointer {
+     DeviceState Sample(f32 x, f32 y, bool primary, bool secondary, bool enabled);
+     void SetRange(s32 width, s32 height);
+     void SetPosition(s32 x, s32 y);
++    void MoveRelative(s32 dx, s32 dy);
+ 
+     s32 width{1920};
+     s32 height{1080};
 diff --git a/src/input_common/CMakeLists.txt b/src/input_common/CMakeLists.txt
+index cbf39c2..6738313 100644
 --- a/src/input_common/CMakeLists.txt
 +++ b/src/input_common/CMakeLists.txt
 @@ -6,6 +6,8 @@
@@ -112,14 +488,16 @@ diff --git a/src/input_common/CMakeLists.txt b/src/input_common/CMakeLists.txt
      helpers/touch_from_buttons.cpp
 diff --git a/src/input_common/drivers/joycon2link.cpp b/src/input_common/drivers/joycon2link.cpp
 new file mode 100644
+index 0000000..fbf225a
 --- /dev/null
 +++ b/src/input_common/drivers/joycon2link.cpp
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,276 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include <chrono>
 +#include <cstdlib>
 +#include <string_view>
 +#include <boost/asio.hpp>
++#include "common/joycon2link_optical.h"
 +#include "common/logging.h"
 +#include "common/settings.h"
 +#include "input_common/drivers/joycon2link.h"
@@ -314,7 +692,11 @@ new file mode 100644
 +        bool connected{};
 +    };
 +    std::array<State, 2> hands{};
++    udp::endpoint client;
++    Clock::time_point next_request{};
++    std::uint8_t last_request{};
 +    const auto neutral = [&](int side) {
++        Common::JoyCon2LinkOptical::Clear(static_cast<std::size_t>(side));
 +        ResetControllerInput(Identifier(side));
 +    };
 +    while (!stop.stop_requested()) {
@@ -326,7 +708,11 @@ new file mode 100644
 +            if (error) {
 +                break;
 +            }
-+            const auto report = JoyCon2LinkWire::Decode(std::span{bytes}.first(size));
++            const auto packet = std::span{bytes}.first(size);
++            if (Common::JoyCon2LinkOptical::Receive(packet)) {
++                continue;
++            }
++            const auto report = JoyCon2LinkWire::Decode(packet);
 +            if (!report) {
 +                continue;
 +            }
@@ -340,6 +726,7 @@ new file mode 100644
 +                neutral(report->side);
 +                continue;
 +            }
++            client = sender;
 +            const auto id = Identifier(report->side);
 +            for (const auto& binding : Buttons(report->side)) {
 +                SetButton(id, static_cast<int>(binding.button),
@@ -365,7 +752,17 @@ new file mode 100644
 +                neutral(side);
 +            }
 +        }
-+        std::this_thread::sleep_for(2ms);
++        // Reply on the sender's ephemeral loopback port. This works with older
++        // senders too, and needs no additional listening port in JoyCon2Link.
++        const auto mask = Common::JoyCon2LinkOptical::Requested();
++        if (client.address().is_loopback() && (hands[0].connected || hands[1].connected) &&
++            (mask != last_request || (mask && now >= next_request))) {
++            const std::array<std::uint8_t, 6> request{'J', '2', 'L', 'Q', 1, mask};
++            socket.send_to(boost::asio::buffer(request), client, 0, error);
++            next_request = now + 50ms;
++            last_request = mask;
++        }
++        std::this_thread::sleep_for(1ms);
 +    }
 +    available.store(false);
 +}
@@ -373,6 +770,7 @@ new file mode 100644
 +} // namespace InputCommon
 diff --git a/src/input_common/drivers/joycon2link.h b/src/input_common/drivers/joycon2link.h
 new file mode 100644
+index 0000000..2b9a24e
 --- /dev/null
 +++ b/src/input_common/drivers/joycon2link.h
 @@ -0,0 +1,30 @@
@@ -406,9 +804,9 @@ new file mode 100644
 +};
 +
 +} // namespace InputCommon
-\ No newline at end of file
 diff --git a/src/input_common/helpers/joycon2link_wire.h b/src/input_common/helpers/joycon2link_wire.h
 new file mode 100644
+index 0000000..be06d6e
 --- /dev/null
 +++ b/src/input_common/helpers/joycon2link_wire.h
 @@ -0,0 +1,53 @@
@@ -465,8 +863,28 @@ new file mode 100644
 +}
 +
 +} // namespace InputCommon::JoyCon2LinkWire
-\ No newline at end of file
+diff --git a/src/input_common/input_engine.cpp b/src/input_common/input_engine.cpp
+index 27fadca..ee919ad 100644
+--- a/src/input_common/input_engine.cpp
++++ b/src/input_common/input_engine.cpp
+@@ -496,13 +496,13 @@ bool InputEngine::IsInputIdentifierEqual(const InputIdentifier& input_identifier
+ }
+ 
+ void InputEngine::BeginConfiguration() {
+-    std::scoped_lock lock{mutex_callback};
++    std::scoped_lock lock{mutex, mutex_callback};
+     motion_baselines.clear();
+     configuring = true;
+ }
+ 
+ void InputEngine::EndConfiguration() {
+-    std::scoped_lock lock{mutex_callback};
++    std::scoped_lock lock{mutex, mutex_callback};
+     motion_baselines.clear();
+     configuring = false;
+ }
 diff --git a/src/input_common/main.cpp b/src/input_common/main.cpp
+index 09b9435..90f7312 100644
 --- a/src/input_common/main.cpp
 +++ b/src/input_common/main.cpp
 @@ -8,6 +8,7 @@
@@ -547,6 +965,7 @@ diff --git a/src/input_common/main.cpp b/src/input_common/main.cpp
      std::shared_ptr<VirtualAmiibo> virtual_amiibo;
      std::shared_ptr<VirtualGamepad> virtual_gamepad;
 diff --git a/src/lichii/configuration/configure_dialog.cpp b/src/lichii/configuration/configure_dialog.cpp
+index 745d6b6..908266b 100644
 --- a/src/lichii/configuration/configure_dialog.cpp
 +++ b/src/lichii/configuration/configure_dialog.cpp
 @@ -888,7 +888,8 @@ void ConfigureDialog::SetupControls(int controls) {
@@ -590,6 +1009,7 @@ diff --git a/src/lichii/configuration/configure_dialog.cpp b/src/lichii/configur
                                        SettingsPage::BindCombo(profile, tr("None")));
          auto* map_buttons = SettingsPage::Manage();
 diff --git a/src/lichii/configuration/configure_input.cpp b/src/lichii/configuration/configure_input.cpp
+index 32ba182..3e25a3f 100644
 --- a/src/lichii/configuration/configure_input.cpp
 +++ b/src/lichii/configuration/configure_input.cpp
 @@ -5,6 +5,7 @@
@@ -698,6 +1118,7 @@ diff --git a/src/lichii/configuration/configure_input.cpp b/src/lichii/configura
  
  void ConfigureInput::RestoreConfiguration() {
 diff --git a/src/lichii/configuration/configure_input.h b/src/lichii/configuration/configure_input.h
+index e0f7edb..5a2bb25 100644
 --- a/src/lichii/configuration/configure_input.h
 +++ b/src/lichii/configuration/configure_input.h
 @@ -8,6 +8,7 @@
@@ -708,7 +1129,7 @@ diff --git a/src/lichii/configuration/configure_input.h b/src/lichii/configurati
  
  #include <QKeyEvent>
  #include <QList>
-@@ -62,6 +63,7 @@ class ConfigureInput : public QWidget {
+@@ -62,6 +63,7 @@ public:
      QTabWidget* PlayerTabs() const;
      QCheckBox* PlayerConnected(std::size_t player) const;
      ConfigureInputPlayer* Player(std::size_t player) const;
@@ -716,7 +1137,7 @@ diff --git a/src/lichii/configuration/configure_input.h b/src/lichii/configurati
  
      /// The Map buttons page (Paper: controls-map-buttons): the player picker over the player pages,
      /// each with the console row under it. Built on the first call.
-@@ -88,6 +90,7 @@ class ConfigureInput : public QWidget {
+@@ -88,6 +90,7 @@ private:
      /// Load configuration settings.
      void LoadConfiguration();
      void LoadPlayerControllerIndices();
@@ -724,7 +1145,7 @@ diff --git a/src/lichii/configuration/configure_input.h b/src/lichii/configurati
  
      /// Restore all buttons to their default values.
      void RestoreDefaults();
-@@ -104,6 +107,8 @@ class ConfigureInput : public QWidget {
+@@ -104,6 +107,8 @@ private:
      ConfigureMicrophone* microphone = nullptr;
      Spotlight::SegmentedControl* console_mode = nullptr;
      QWidget* mapping_page = nullptr;
@@ -734,6 +1155,7 @@ diff --git a/src/lichii/configuration/configure_input.h b/src/lichii/configurati
  
      Core::System& system;
 diff --git a/src/lichii/configuration/configure_input_advanced.cpp b/src/lichii/configuration/configure_input_advanced.cpp
+index 5001fac..77d423b 100644
 --- a/src/lichii/configuration/configure_input_advanced.cpp
 +++ b/src/lichii/configuration/configure_input_advanced.cpp
 @@ -152,6 +152,7 @@ void ConfigureInputAdvanced::ApplyConfiguration() {
@@ -753,6 +1175,7 @@ diff --git a/src/lichii/configuration/configure_input_advanced.cpp b/src/lichii/
      ui->random_amiibo_id->setChecked(Settings::values.random_amiibo_id.GetValue());
  
 diff --git a/src/lichii/configuration/configure_input_advanced.ui b/src/lichii/configuration/configure_input_advanced.ui
+index 49e0e70..ceba564 100644
 --- a/src/lichii/configuration/configure_input_advanced.ui
 +++ b/src/lichii/configuration/configure_input_advanced.ui
 @@ -2754,6 +2754,16 @@
@@ -773,6 +1196,7 @@ diff --git a/src/lichii/configuration/configure_input_advanced.ui b/src/lichii/c
                        <widget class="QCheckBox" name="enable_procon_driver">
                         <property name="toolTip">
 diff --git a/src/lichii/configuration/configure_input_player.cpp b/src/lichii/configuration/configure_input_player.cpp
+index 0afb45a..0448460 100644
 --- a/src/lichii/configuration/configure_input_player.cpp
 +++ b/src/lichii/configuration/configure_input_player.cpp
 @@ -107,6 +107,10 @@ QString GetButtonName(Common::Input::ButtonNames button_name) {
@@ -870,9 +1294,10 @@ diff --git a/src/lichii/configuration/configure_input_player.cpp b/src/lichii/co
      auto analog_mappings = input_subsystem->GetAnalogMappingForDevice(device);
      auto motion_mappings = input_subsystem->GetMotionMappingForDevice(device);
 diff --git a/src/lichii/configuration/configure_input_player.h b/src/lichii/configuration/configure_input_player.h
+index 837c8df..2fc4744 100644
 --- a/src/lichii/configuration/configure_input_player.h
 +++ b/src/lichii/configuration/configure_input_player.h
-@@ -86,6 +86,10 @@ class ConfigureInputPlayer : public QWidget {
+@@ -86,6 +86,10 @@ public:
      /// Update the input devices combobox.
      void UpdateInputDeviceCombobox();
  
@@ -883,7 +1308,7 @@ diff --git a/src/lichii/configuration/configure_input_player.h b/src/lichii/conf
      /// Updates the list of controller profiles.
      void UpdateInputProfiles();
  
-@@ -155,6 +159,7 @@ class ConfigureInputPlayer : public QWidget {
+@@ -155,6 +159,7 @@ private:
  
      /// Update UI to reflect current configuration.
      void UpdateUI();
@@ -892,6 +1317,7 @@ diff --git a/src/lichii/configuration/configure_input_player.h b/src/lichii/conf
      /// Puts the right column beside the controller, or under the left one when the page is narrow.
      void ArrangeColumns();
 diff --git a/src/lichii/hotkeys.cpp b/src/lichii/hotkeys.cpp
+index 7f76bbd..3f294b5 100644
 --- a/src/lichii/hotkeys.cpp
 +++ b/src/lichii/hotkeys.cpp
 @@ -205,13 +205,12 @@ void ControllerShortcut::ControllerUpdateEvent(Core::HID::ControllerTriggerType
@@ -915,6 +1341,7 @@ diff --git a/src/lichii/hotkeys.cpp b/src/lichii/hotkeys.cpp
 -    active = false;
  }
 diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
+index b8855d4..5960a14 100644
 --- a/src/lichii/main_window.cpp
 +++ b/src/lichii/main_window.cpp
 @@ -7,6 +7,7 @@
@@ -1070,6 +1497,7 @@ diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
          if (emulation_running) {
              QtCommon::system->GetAppletManager().PressHomeButton();
 diff --git a/src/qt_common/config/uisettings.cpp b/src/qt_common/config/uisettings.cpp
+index 0658d01..0f86761 100644
 --- a/src/qt_common/config/uisettings.cpp
 +++ b/src/qt_common/config/uisettings.cpp
 @@ -30,7 +30,7 @@ namespace UISettings {
@@ -1090,6 +1518,7 @@ diff --git a/src/qt_common/config/uisettings.cpp b/src/qt_common/config/uisettin
      {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Slow Speed")).toStdString(),          QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+X"),  std::string(""), Qt::ApplicationShortcut, false}},
      {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Mouse Panning")).toStdString(),       QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+F9"), std::string(""), Qt::ApplicationShortcut, false}},
 diff --git a/src/qt_common/config/uisettings.h b/src/qt_common/config/uisettings.h
+index 6a6cd7e..b1edd16 100644
 --- a/src/qt_common/config/uisettings.h
 +++ b/src/qt_common/config/uisettings.h
 @@ -273,7 +273,7 @@ void SaveWindowState();

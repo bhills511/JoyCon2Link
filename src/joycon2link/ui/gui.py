@@ -47,6 +47,7 @@ try:
         QSpinBox,
         QSplitter,
         QSystemTrayIcon,
+        QTabWidget,
         QVBoxLayout,
         QWidget,
     )
@@ -68,6 +69,11 @@ QLabel, QCheckBox, QRadioButton { background: transparent; }
 QMainWindow { background: #101114; }
 QScrollArea { border: none; background: #101114; }
 QScrollArea > QWidget > QWidget { background: #101114; }
+QTabWidget::pane { border: none; }
+QTabBar::tab { color: #bbc4d2; background: #1a1e26; padding: 10px 18px;
+              border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 3px; }
+QTabBar::tab:selected { background: #323947; color: white; border-bottom: 2px solid #fe6486; }
+QTabBar::tab:disabled { color: #747c8a; }
 QFrame#card {
     background: #181b22;
     border: 1px solid #2c313c;
@@ -395,6 +401,8 @@ class ControllerCard(QFrame):
             index = max(0, self.mode.findData(desired))
             self.mode.setCurrentIndex(index)
             self.mode.blockSignals(False)
+        self.mouse_box.setEnabled(info.get("mouse_available", True))
+        self.mouse_box.setText("Mouse · Auto" if info.get("mouse_auto") else "Mouse mode")
         mouse_on = bool(info.get("mouse_enabled"))
         if self.mouse_box.isChecked() != mouse_on:
             self.mouse_box.blockSignals(True)
@@ -509,6 +517,8 @@ class _Half(QWidget):
         self.link_button.setText("Disconnect")
         self._address = str(info.get("address") or "")
         self.mouse_box.blockSignals(True)
+        self.mouse_box.setEnabled(info.get("mouse_available", True))
+        self.mouse_box.setText("Mouse · Auto" if info.get("mouse_auto") else "Mouse mode")
         self.mouse_box.setChecked(bool(info.get("mouse_enabled")))
         self.mouse_box.blockSignals(False)
         self.mouse_box.setVisible(bool(self._address))
@@ -642,16 +652,64 @@ class PairCard(QFrame):
         box.blockSignals(False)
 
 
-class SettingsDialog(QDialog):
+class SettingsPage(QWidget):
     def __init__(self, hub: Hub, parent=None) -> None:
         super().__init__(parent)
         self.hub = hub
-        self.setWindowTitle("Settings")
-        self.setModal(True)
-        self.resize(460, 560)
+        self.owner = parent
+        self.pages = QTabWidget()
+        self.forms = {}
+        for section in ("General", "Shortcuts", "Mouse", "Manual", "Dongle"):
+            contents = QWidget()
+            layout = QFormLayout(contents)
+            layout.setContentsMargins(20, 18, 20, 18)
+            layout.setSpacing(12)
+            layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(contents)
+            self.pages.addTab(scroll, section)
+            self.forms[section] = layout
+        self.pages.setTabEnabled(3, hub.direct is None)
+        self.pages.setTabEnabled(4, hub.cfg.backend == "bumble" or
+                                 (hub.cfg.backend == "auto" and getattr(hub, "dedicated", False)))
         cfg = hub.cfg
-        form = QFormLayout()
-        form.setSpacing(10)
+        form = self.forms["General"]
+        self.virtual = QCheckBox("Also send a virtual controller to Steam and other apps (restart required)")
+        self.virtual.setChecked(cfg.direct_virtual)
+        form.addRow("Lichii Direct", self.virtual)
+        short = self.forms["Shortcuts"]
+        manual = self.forms["Manual"]
+        mouse = self.forms["Mouse"]
+        self.actions = {}
+        for action, label in (("mouse", "Mouse mode"), ("grip", "Switch grip profile"),
+                              ("recal", "Recalibrate motion"), ("layout", "Cycle player layout")):
+            local = QCheckBox("Manual")
+            direct = QCheckBox("Lichii Direct")
+            local.setChecked(getattr(cfg, action + "_shortcut"))
+            direct.setChecked(cfg.direct_actions.get(action, cfg.direct_local_shortcuts))
+            self.actions[action] = (local, direct)
+            short.addRow(label, _row(local, direct))
+        note = QLabel("Unchecked shortcuts leave the buttons available to other apps. "
+                      "If both holds use SL + SR, Direct prioritizes mouse and Manual prioritizes grip. "
+                      "Configure Direct Join/Split in Lichii’s hotkey settings.")
+        note.setWordWrap(True)
+        short.addRow(note)
+        self.mouse_policy = QComboBox()
+        for label, value in (("Automatic when requested by Lichii", "automatic"),
+                             ("Manual only", "manual"), ("Off", "off")):
+            self.mouse_policy.addItem(label, value)
+        self.mouse_policy.setCurrentIndex(self.mouse_policy.findData(cfg.mouse_policy))
+        self.mouse_target = QComboBox()
+        self.mouse_target.addItem("Game", "game")
+        self.mouse_target.addItem("Windows cursor", "cursor")
+        self.mouse_target.setCurrentIndex(self.mouse_target.findData(cfg.mouse_target))
+        mouse.addRow("Mode", self.mouse_policy)
+        mouse.addRow("Target", self.mouse_target)
+        info = QLabel("Automatic activates only with Direct and Game selected. "
+                      "A card or shortcut can override a request until the game releases it.")
+        info.setWordWrap(True)
+        mouse.addRow(info)
 
         self.accel = [QLineEdit(part) for part in cfg.accel_map]
         self.gyro = [QLineEdit(part) for part in cfg.gyro_map]
@@ -661,8 +719,8 @@ class SettingsDialog(QDialog):
             accel_row.addWidget(box)
         for box in self.gyro:
             gyro_row.addWidget(box)
-        form.addRow("Accel map", _wrap(accel_row))
-        form.addRow("Gyro map", _wrap(gyro_row))
+        manual.addRow("Accel map", _wrap(accel_row))
+        manual.addRow("Gyro map", _wrap(gyro_row))
 
         self.deadzone = QDoubleSpinBox()
         self.deadzone.setRange(0.0, 0.40)
@@ -674,7 +732,19 @@ class SettingsDialog(QDialog):
         self.port = QSpinBox()
         self.port.setRange(1, 65535)
         self.port.setValue(cfg.dsu_port)
-        form.addRow("DSU port", self.port)
+        manual.addRow("DSU port", self.port)
+        self.idle_sleep = QSpinBox()
+        self.idle_disconnect = QSpinBox()
+        for field, value, label in (
+            (self.idle_sleep, cfg.idle_sleep_minutes, "Idle sleep"),
+            (self.idle_disconnect, cfg.idle_disconnect_minutes, "Idle disconnect"),
+        ):
+            field.setRange(0, 1440)
+            field.setSpecialValueText("Never")
+            field.setSuffix(" min")
+            field.setValue(value)
+            field.setToolTip("Minutes since the last input from each Bluetooth controller.")
+            form.addRow(label, field)
 
         self.hold = QSlider(Qt.Orientation.Horizontal)
         self.hold.setRange(5, 50)
@@ -684,7 +754,7 @@ class SettingsDialog(QDialog):
         hold_row = QHBoxLayout()
         hold_row.addWidget(self.hold, 1)
         hold_row.addWidget(self.hold_label)
-        form.addRow("Recalibrate hold", _wrap(hold_row))
+        short.addRow("Recalibrate hold", _wrap(hold_row))
 
         self.which = QComboBox()
         for label, value in (
@@ -696,11 +766,11 @@ class SettingsDialog(QDialog):
             self.which.addItem(label, value)
         index = max(0, self.which.findData(cfg.recal_buttons))
         self.which.setCurrentIndex(index)
-        form.addRow("Recalibrate buttons", self.which)
+        short.addRow("Recalibrate buttons", self.which)
 
         self.passthrough = QCheckBox("Keep sending Capture / C to the game after the hold")
         self.passthrough.setChecked(cfg.recal_passthrough)
-        form.addRow("", self.passthrough)
+        short.addRow("", self.passthrough)
 
         self.close_tray = QCheckBox("Close button hides to the tray")
         self.close_tray.setChecked(cfg.close_to_tray)
@@ -716,7 +786,7 @@ class SettingsDialog(QDialog):
         self.dual_motion.addItem("Right Joy-Con", "right")
         self.dual_motion.addItem("Left Joy-Con", "left")
         self.dual_motion.setCurrentIndex(0 if cfg.dual_motion != "left" else 1)
-        form.addRow("Motion 1 (slot 0)", self.dual_motion)
+        manual.addRow("Motion 1 (slot 0)", self.dual_motion)
         self.claim_pairing = QCheckBox("Pairs were taken over by this PC (Joy-Con 2 wakes here)")
         self.claim_pairing.setChecked(bool(cfg.claim_pairing))
         self.claim_pairing.setToolTip(
@@ -724,7 +794,7 @@ class SettingsDialog(QDialog):
             "controller's single bond slot, the way a console does. A controller left bonded "
             "to a console needs SYNC on that console to go back."
         )
-        form.addRow("Take over pairing", self.claim_pairing)
+        self.forms["Dongle"].addRow("Take over pairing", self.claim_pairing)
         self.sideways_l = QComboBox()
         self.sideways_r = QComboBox()
         for box, value in ((self.sideways_l, cfg.sideways_l), (self.sideways_r, cfg.sideways_r)):
@@ -737,8 +807,8 @@ class SettingsDialog(QDialog):
                 "Extra quarter turn for a Joy-Con held sideways. Watch the card: its detail "
                 "line says which way the stick is being sent while you tilt it."
             )
-        form.addRow("Left Joy-Con sideways", self.sideways_l)
-        form.addRow("Right Joy-Con sideways", self.sideways_r)
+        manual.addRow("Left Joy-Con sideways", self.sideways_l)
+        manual.addRow("Right Joy-Con sideways", self.sideways_r)
         self.steer_l = QComboBox()
         self.steer_r = QComboBox()
         self.steer_invert_l = QCheckBox("Flip steering")
@@ -760,9 +830,9 @@ class SettingsDialog(QDialog):
             "that moves is the one that steers."
         )
         self.measure_wheel.clicked.connect(self._measure_wheel)
-        form.addRow("Left wheel steering", _row(self.steer_l, self.steer_invert_l))
-        form.addRow("Right wheel steering", _row(self.steer_r, self.steer_invert_r))
-        form.addRow("", self.measure_wheel)
+        manual.addRow("Left wheel steering", _row(self.steer_l, self.steer_invert_l))
+        manual.addRow("Right wheel steering", _row(self.steer_r, self.steer_invert_r))
+        manual.addRow("", self.measure_wheel)
         self.mode_hold = QDoubleSpinBox()
         self.mode_hold.setRange(0.4, 4.0)
         self.mode_hold.setSingleStep(0.1)
@@ -779,12 +849,7 @@ class SettingsDialog(QDialog):
             self.mode_buttons.addItem(label, value)
         index = self.mode_buttons.findData(str(cfg.mode_hold_buttons))
         self.mode_buttons.setCurrentIndex(index if index >= 0 else 0)
-        form.addRow("Switch grip hold", _row(self.mode_hold, self.mode_buttons))
-        self.direct_local_shortcuts = QCheckBox("Keep JoyCon2Link shortcuts active in Lichii Direct")
-        self.direct_local_shortcuts.setChecked(cfg.direct_local_shortcuts)
-        form.addRow("Lichii Direct", self.direct_local_shortcuts)
-        self.mouse_shortcut = QCheckBox("Enable Joy-Con mouse shortcut")
-        self.mouse_shortcut.setChecked(cfg.mouse_shortcut)
+        short.addRow("Switch grip hold", _row(self.mode_hold, self.mode_buttons))
         self.mouse_combo = QLineEdit(cfg.mouse_combo.upper().replace("+", " + "))
         self.mouse_combo.setToolTip(
             "Use Joy-Con button names such as SL + SR, L + UP, or STICK_L. "
@@ -796,27 +861,29 @@ class SettingsDialog(QDialog):
         self.mouse_hold.setDecimals(1)
         self.mouse_hold.setSuffix(" s")
         self.mouse_hold.setValue(cfg.mouse_hold_s)
-        self.mouse_shortcut.toggled.connect(self.mouse_combo.setEnabled)
-        self.mouse_shortcut.toggled.connect(self.mouse_hold.setEnabled)
-        self.mouse_combo.setEnabled(cfg.mouse_shortcut)
-        self.mouse_hold.setEnabled(cfg.mouse_shortcut)
+        def update_mouse_fields(*_):
+            enabled = any(box.isChecked() for box in self.actions["mouse"])
+            self.mouse_combo.setEnabled(enabled)
+            self.mouse_hold.setEnabled(enabled)
+        for box in self.actions["mouse"]:
+            box.toggled.connect(update_mouse_fields)
+        update_mouse_fields()
         self.mouse_feedback = QCheckBox("Vibrate briefly when mouse mode changes")
         self.mouse_feedback.setChecked(cfg.mouse_feedback)
         self.mouse_suppress_clicks = QCheckBox("Keep mouse buttons from reaching games")
         self.mouse_suppress_clicks.setChecked(cfg.mouse_suppress_clicks)
-        form.addRow("Mouse mode", self.mouse_shortcut)
-        form.addRow("Mouse shortcut hold", _row(self.mouse_combo, self.mouse_hold))
-        form.addRow("", self.mouse_feedback)
-        form.addRow("", self.mouse_suppress_clicks)
+        short.addRow("Mouse shortcut hold", _row(self.mouse_combo, self.mouse_hold))
+        mouse.addRow("", self.mouse_feedback)
+        mouse.addRow("", self.mouse_suppress_clicks)
         self.save_profile = QPushButton("Save current grip as kart")
         self.save_profile.setToolTip(
             "Stores the current layout, sideways turns and steering axes under [profiles.kart]."
         )
         self.save_profile.clicked.connect(self._save_profile)
-        form.addRow("", self.save_profile)
+        manual.addRow("", self.save_profile)
         self.hotkey = QLineEdit(cfg.layout_hotkey)
         self.hotkey.setPlaceholderText("off — example ctrl+alt+j")
-        form.addRow("Layout hotkey", self.hotkey)
+        short.addRow("Layout hotkey", self.hotkey)
         flags = QVBoxLayout()
         for box in (self.close_tray, self.min_tray, self.start_min, self.start_win, self.show_console):
             flags.addWidget(box)
@@ -826,7 +893,7 @@ class SettingsDialog(QDialog):
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
+        buttons.rejected.connect(self.owner._close_settings)
         root = QVBoxLayout(self)
         hint = QLabel(
             "Axis maps use entries like -x, +y, z. Flat on a Joy-Con 2 reads y=-1. "
@@ -834,13 +901,8 @@ class SettingsDialog(QDialog):
         )
         hint.setWordWrap(True)
         hint.setObjectName("subtle")
-        root.addWidget(hint)
-        contents = QWidget()
-        contents.setLayout(form)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(contents)
-        root.addWidget(scroll)
+        manual.addRow(hint)
+        root.addWidget(self.pages, 1)
         root.addWidget(buttons)
 
     def _save_profile(self) -> None:
@@ -889,7 +951,7 @@ class SettingsDialog(QDialog):
             return
         cfg = self.hub.cfg
         mouse_combo = cfg.mouse_combo
-        if self.mouse_shortcut.isChecked():
+        if any(box.isChecked() for box in self.actions["mouse"]):
             try:
                 mouse_combo = normalize_mouse_combo(self.mouse_combo.text())
             except ValueError as exc:
@@ -901,6 +963,8 @@ class SettingsDialog(QDialog):
         cfg.gyro_map = gyro  # type: ignore[assignment]
         cfg.stick_deadzone = float(self.deadzone.value())
         cfg.dsu_port = int(self.port.value())
+        cfg.idle_sleep_minutes = self.idle_sleep.value()
+        cfg.idle_disconnect_minutes = self.idle_disconnect.value()
         cfg.recal_hold_s = self.hold.value() / 10.0
         cfg.recal_buttons = str(self.which.currentData())
         cfg.recal_passthrough = self.passthrough.isChecked()
@@ -919,8 +983,14 @@ class SettingsDialog(QDialog):
         cfg.steer_invert_r = self.steer_invert_r.isChecked()
         cfg.mode_hold_s = float(self.mode_hold.value())
         cfg.mode_hold_buttons = str(self.mode_buttons.currentData())
-        cfg.direct_local_shortcuts = self.direct_local_shortcuts.isChecked()
-        cfg.mouse_shortcut = self.mouse_shortcut.isChecked()
+        for action, (local, direct) in self.actions.items():
+            setattr(cfg, action + "_shortcut", local.isChecked())
+            cfg.direct_actions[action] = direct.isChecked()
+        cfg.direct_local_shortcuts = all(cfg.direct_actions.values())
+        cfg.direct_virtual = self.virtual.isChecked()
+        self.hub.release_mouse_buttons()
+        cfg.mouse_policy = self.mouse_policy.currentData()
+        cfg.mouse_target = self.mouse_target.currentData()
         cfg.mouse_combo = mouse_combo
         cfg.mouse_hold_s = self.mouse_hold.value()
         cfg.mouse_feedback = self.mouse_feedback.isChecked()
@@ -938,10 +1008,8 @@ class SettingsDialog(QDialog):
         message = f"{message} {set_console_visible(cfg.show_console)}"
         self.hub.note(message)
         self.hub.apply_runtime(cfg, dsu_endpoint_changed=dsu_changed)
-        parent = self.parent()
-        if parent is not None and hasattr(parent, "apply_layout_hotkey"):
-            parent.apply_layout_hotkey()
-        self.accept()
+        self.owner.apply_layout_hotkey()
+        self.owner._close_settings()
 
 
 def _wrap(layout) -> QWidget:
@@ -971,7 +1039,14 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(900, 600)
 
         root = QWidget()
-        self.setCentralWidget(root)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(root, "Controllers")
+        self.settings_host = QWidget()
+        self.settings_layout = QVBoxLayout(self.settings_host)
+        self.tabs.addTab(self.settings_host, "Settings")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.setCentralWidget(self.tabs)
         outer = QVBoxLayout(root)
         outer.setContentsMargins(18, 16, 18, 12)
         outer.setSpacing(10)
@@ -999,12 +1074,9 @@ class MainWindow(QMainWindow):
         setup_button.clicked.connect(self._open_setup)
         recal_button = QPushButton("Recalibrate")
         recal_button.clicked.connect(self.hub.request_recal)
-        settings_button = QPushButton("Settings")
-        settings_button.clicked.connect(self._open_settings)
         buttons.addWidget(self.pair_button)
         buttons.addWidget(setup_button)
         buttons.addWidget(recal_button)
-        buttons.addWidget(settings_button)
         emulator_button = QPushButton("Emulator setup")
         emulator_button.clicked.connect(self._open_emulator_help)
         buttons.addWidget(emulator_button)
@@ -1196,7 +1268,17 @@ class MainWindow(QMainWindow):
         EmulatorHelp(self.hub, self).exec()
 
     def _open_settings(self) -> None:
-        SettingsDialog(self.hub, self).exec()
+        self.tabs.setCurrentIndex(1)
+
+    def _tab_changed(self, index):
+        if index and not self.settings_layout.count():
+            self.settings_layout.addWidget(SettingsPage(self.hub, self))
+
+    def _close_settings(self):
+        self.tabs.setCurrentIndex(0)
+        item = self.settings_layout.takeAt(0)
+        if item:
+            item.widget().deleteLater()
 
     def _open_setup(self) -> None:
         from joycon2link.ui.wizard import SetupWizard
@@ -1205,6 +1287,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_mouse_target(self) -> None:
         cfg = self.hub.cfg
+        self.hub.release_mouse_buttons()
         cfg.mouse_target = "game" if cfg.mouse_target == "cursor" else "cursor"
         path = cfg.config_path
         if path is not None:
