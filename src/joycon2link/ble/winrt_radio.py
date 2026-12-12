@@ -206,12 +206,11 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
     def discovered(numeric, address, info, details):
         if stop.is_set():
             return
-        if hub.link_paused(address):
-            hub.take_link_release(address)
-            log_decision(address, details, "released link; reconnect allowed")
         if address in sessions:
             log_decision(address, details, "session already scheduled")
             return
+        if hub.take_link_release(address):
+            log_decision(address, details, "released link; reconnect allowed")
         model = info.model if info else known.get(address)
         if model is None or (address not in known and cfg.require_sync and not info.sync_advertisement):
             log_decision(address, details, "waiting for SYNC on unknown controller")

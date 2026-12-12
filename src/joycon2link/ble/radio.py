@@ -386,6 +386,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             attempt = 0
             handed_to_scan = False
             while not stop.is_set():
+                if hub.take_link_release(address):
+                    break
                 ran = False
                 phase = "connecting" if attempt == 0 else f"reconnecting ({attempt})"
                 hub.set_link_state(address, phase)
@@ -457,7 +459,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                         except Exception as exc:
                             log.debug("%s: disconnect after setup failure: %s", address, exc)
                         raise
-                    if stop.is_set():
+                    if stop.is_set() or hub.link_paused(address):
                         break
                     hub.set_link_state(address, "reconnecting (0)")
                     hub.note(f"reconnect {model.label} {address}: dropped, direct connect again")
@@ -493,9 +495,15 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     break
                 delay = reconnect_delay(attempt, cfg.reconnect_initial_s, cfg.reconnect_max_s)
                 hub.note(f"reconnect {model.label} {address}: next try in {delay:.0f}s")
-                await asyncio.sleep(delay)
+                deadline = loop.time() + delay
+                while not stop.is_set() and not hub.link_paused(address):
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(remaining, 0.25))
                 del ran
             if not handed_to_scan:
+                hub.take_link_release(address)
                 _release_busy(address)
                 hub.set_link_state(address, "down")
                 hub.note(f"reconnect {model.label} {address}: stopped")
@@ -777,7 +785,10 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
 
                 async def watch_silence() -> None:
                     while not silent.done():
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(0.25)
+                        if hub.link_paused(address):
+                            silent.set_result(None)
+                            return
                         if watch.expired(asyncio.get_running_loop().time()):
                             silent.set_result(watch.idle(asyncio.get_running_loop().time()))
                             return
@@ -793,7 +804,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 if disconnected in done:
                     reason = f"link lost ({disconnected.result()})"
                 elif silent in done:
-                    reason = f"silent for {silent.result():.0f} s"
+                    idle = silent.result()
+                    reason = "Disconnected manually" if idle is None else f"silent for {idle:.0f} s"
                     log.info("%s %s: %s, dropping the link", model.label, address, reason)
                     hub.note(f"{model.label} {address}: {reason}, reconnecting")
                     try:

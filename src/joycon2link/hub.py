@@ -591,6 +591,7 @@ class Hub:
         with self._lock:
             self._paused_links.add(address)
         self.note(f"{address}: releasing the link")
+        self.set_banner("Hold SYNC on that Joy-Con if it does not reconnect.")
 
     def take_link_release(self, address: str) -> bool:
         """True once per release request, so the next advert may connect again."""
@@ -1458,7 +1459,7 @@ class Hub:
                         "label": self._friendly(live),
                         "address": live.address,
                         "connected": live.connected,
-                        "pc_link": self.cfg.backend == "winrt" and live.source != "hid",
+                        "can_release_link": live.source == "ble",
                         "link_paused": False,
                         "interval_ms": live.interval_ms,
                         "latency": live.latency,

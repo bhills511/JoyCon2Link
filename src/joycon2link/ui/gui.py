@@ -348,8 +348,8 @@ class ControllerCard(QFrame):
         self.motion_box.set_quat(self.canvas.quat)
 
     def show_info(self, info: dict) -> None:
-        self.link_button.setVisible(bool(info.get("pc_link")))
-        self.link_button.setText("Disconnect")
+        self.link_button.setVisible(bool(info.get("can_release_link")))
+        self.link_button.setText("Disconnect" if info.get("connected") else "Reset connection")
         self.address = str(info.get("address") or "")
         label = str(info.get("label") or "Controller")
         self.title.setText(label)
@@ -509,8 +509,8 @@ class _Half(QWidget):
         StickCalWizard(hub, self._address, self).exec()
 
     def show_info(self, info: dict) -> None:
-        self.link_button.setVisible(bool(info.get("pc_link")))
-        self.link_button.setText("Disconnect")
+        self.link_button.setVisible(bool(info.get("can_release_link")))
+        self.link_button.setText("Disconnect" if info.get("connected") else "Reset connection")
         self._address = str(info.get("address") or "")
         self.mouse_box.blockSignals(True)
         self.mouse_box.setChecked(bool(info.get("mouse_enabled")))
@@ -1337,7 +1337,7 @@ class MainWindow(QMainWindow):
 
     def _sync_cards(self, controllers: tuple[dict, ...]) -> None:
         rows = list(controllers) or [
-            {
+            {           {
                 "label": "No controller yet",
                 "address": "",
                 "model": "",
