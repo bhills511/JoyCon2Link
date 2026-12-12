@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -139,6 +140,7 @@ class Snapshot:
 class Hub:
     def __init__(self, cfg: AppConfig, *, direct: LichiiDirect | None = None) -> None:
         self.direct = direct
+        self._direct_split: bool | None = None
         self.cfg = cfg
         self._lock = threading.RLock()
         self.mode_gesture = ModeGesture(cfg.mode_hold_s, cfg.mode_hold_buttons)
@@ -848,7 +850,39 @@ class Hub:
                 live.address
                 for live in sorted(lives, key=lambda live: self._preferred_slot(live))
             ]
-        return assign_players(rows, order=order)
+            direct_split = self._direct_split
+            direct_hands = {
+                live.address: live.model
+                for live in lives
+                if live.source == "ble" and live.model in (Model.LEFT, Model.RIGHT)
+            }
+        plan = assign_players(rows, order=order)
+        if self.direct is not None and direct_split is not None:
+            for address, model in direct_hands.items():
+                plan[address] = 0x02 if direct_split and model is Model.RIGHT else 0x01
+        return plan
+
+    async def play_direct_layout_feedback(self, *, split: bool) -> None:
+        with self._lock:
+            self._direct_split = split
+            hands = [
+                live.address for live in self.controllers.values()
+                if live.connected and live.source == "ble" and live.model in (Model.LEFT, Model.RIGHT)
+            ]
+        try:
+            for _ in range(2 if split else 1):
+                for address in hands:
+                    self._feedback_one(address, "led", 0x0F)
+                    self._feedback_one(address, "rumble", "mouse_toggle")
+                await asyncio.sleep(0.10)
+                for address in hands:
+                    self._feedback_one(address, "led", 0)
+                await asyncio.sleep(0.08)
+        finally:
+            plan = self.led_plan()
+            for address in hands:
+                if address in plan:
+                    self._feedback_one(address, "led", plan[address])
 
     def refresh_leds(self) -> None:
         for address, mask in self.led_plan().items():

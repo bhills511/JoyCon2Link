@@ -10,7 +10,7 @@ import threading
 from joycon2link.config import AppConfig, bundle_root, load_config
 from joycon2link.dsu.server import DsuServer
 from joycon2link.hub import Hub
-from joycon2link.output.lichii_direct import LichiiDirect
+from joycon2link.output.lichii_direct import LichiiDirect, listen_for_layout_feedback
 from joycon2link.output.vigem import VirtualPads
 from joycon2link.ui.status import format_status
 
@@ -87,6 +87,10 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             log.error("output pump stopped: %s", task.exception())
 
     pump_task.add_done_callback(report_pump)
+    feedback_task = None
+    if hub.direct is not None:
+        feedback_task = asyncio.create_task(listen_for_layout_feedback(hub))
+        feedback_task.add_done_callback(report_pump)
     from joycon2link.input.hid_watch import HidWatcher
 
     watcher = HidWatcher(cfg, hub)
@@ -140,6 +144,9 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
         watcher.stop()
         stop.set()
         pump_task.cancel()
+        if feedback_task is not None:
+            feedback_task.cancel()
+            await asyncio.gather(feedback_task, return_exceptions=True)
         pads.close()
         if server is not None:
             server.close()

@@ -536,10 +536,22 @@ async def _session(
             log.info("winrt: %s no vibration characteristic (%s)", address, exc)
 
         async def pump_feedback() -> None:
+            from joycon2link.protocol.commands import player_leds
+
             counter = 0
             while not stop.is_set():
                 batch = hub.drain_feedback(address)
                 for kind, payload in batch:
+                    if kind == "led":
+                        writer = data_writer()
+                        writer.write_bytes(bytearray(player_leds(int(payload))))
+                        try:
+                            await asyncio.wait_for(
+                                command_char.write_value_async(writer.detach_buffer()), 1.0
+                            )
+                        except Exception as exc:
+                            log.info("winrt: %s player LED write failed (%s)", address, exc)
+                        continue
                     if kind != "rumble" or vib is None:
                         continue
                     if payload == "mouse_toggle":

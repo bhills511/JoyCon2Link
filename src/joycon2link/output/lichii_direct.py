@@ -1,5 +1,6 @@
 """Send physical Joy-Con reports to Lichii's local Direct receiver."""
 
+import asyncio
 import socket
 import struct
 import time
@@ -9,7 +10,19 @@ from joycon2link.protocol.ids import ACCEL_LSB_PER_G, GYRO_DPS_PER_LSB
 
 _PACKET = struct.Struct("<4sBBBBQI8f")
 _ENDPOINT = ("127.0.0.1", 26771)
+_FEEDBACK_ENDPOINT = ("127.0.0.1", 26772)
 _ZERO = (0.0, 0.0, 0.0)
+
+
+async def listen_for_layout_feedback(hub) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(_FEEDBACK_ENDPOINT)
+        receiver.setblocking(False)
+        loop = asyncio.get_running_loop()
+        while True:
+            packet, _sender = await loop.sock_recvfrom(receiver, 64)
+            if packet in (b"J2LF\x01\x00", b"J2LF\x01\x01"):
+                await hub.play_direct_layout_feedback(split=bool(packet[-1]))
 
 
 class LichiiDirect:
