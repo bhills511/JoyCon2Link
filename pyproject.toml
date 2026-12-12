@@ -1,6 +1,6 @@
 [project]
 name = "joycon2link"
-version = "0.2.1"
+version = "0.2.2"
 description = "Joy-Con 2 input and motion for Windows, with Windows Bluetooth and dedicated USB adapter support"
 readme = "README.md"
 requires-python = ">=3.11"

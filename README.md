@@ -220,3 +220,13 @@ A previous Windows app (Joy2Win) rode the normal Windows BLE stack, which is the
 JoyCon2Link's own code is licensed under MIT. See `LICENSE`. Bundled third-party components retain their own licenses.
 
 Realtek firmware in `firmware/` is not MIT. Binary redistribution is allowed by `firmware/LICENCE.rtlwifi_firmware.txt` if the copyright notice and disclaimer travel with it. Those are copied in `NOTICE`. The files are `rtl8761bu_fw.bin`, `rtl8761bu_config.bin`, `rtl8821c_fw.bin`, and `rtl8821c_config.bin`. Do not reverse engineer them, and do not use Realtek's name to promote this program. If a copy is missing, `python scripts/download_firmware.py` fetches the same linux-firmware blobs.
+
+### Lichii Direct source patch
+
+[Download the source patch](patches/Lichii-JoyCon2Link-Direct.patch) from
+[Lichii PR #3421](https://github.com/zortos293/Lichii/pull/3421) at revision
+`22c82398`. The Windows app includes a copy under `_internal/patches`.
+From a matching Lichii source checkout, run `git apply --check` on the patch
+before applying it with `git apply` and rebuilding Lichii. For the app's
+portable-build installer, select a ZIP containing the already-built Direct
+executable.

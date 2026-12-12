@@ -1,0 +1,1103 @@
+diff --git a/src/common/input.h b/src/common/input.h
+--- a/src/common/input.h
++++ b/src/common/input.h
+@@ -307,6 +307,10 @@ enum class ButtonNames {
+     ButtonForward,
+     ButtonTask,
+     ButtonExtra,
++
++    // Joy-Con 2 charging grip
++    ButtonGL,
++    ButtonGR,
+ };
+ 
+ // Callback data consisting of an input type and the equivalent data status
+diff --git a/src/common/settings.h b/src/common/settings.h
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -976,6 +976,8 @@ struct Values {
+     };
+     Setting<bool> controller_navigation{linkage, true, "controller_navigation", Category::Controls};
+     Setting<bool> enable_joycon_driver{linkage, true, "enable_joycon_driver", Category::Controls};
++    Setting<bool> enable_joycon2link_direct{linkage, false, "enable_joycon2link_direct",
++                                          Category::Controls};
+     Setting<bool> enable_procon_driver{linkage, false, "enable_procon_driver", Category::Controls};
+ 
+     SwitchableSetting<bool> vibration_enabled{linkage, true, "vibration_enabled",
+diff --git a/src/hid_core/frontend/emulated_controller.cpp b/src/hid_core/frontend/emulated_controller.cpp
+--- a/src/hid_core/frontend/emulated_controller.cpp
++++ b/src/hid_core/frontend/emulated_controller.cpp
+@@ -669,7 +669,7 @@ void EmulatedController::DisableConfiguration() {
+             Disconnect();
+         }
+         SetNpadStyleIndex(tmp_npad_type);
+-        original_npad_type.store(tmp_npad_type);
++        CommitNpadStyleIndex(tmp_npad_type);
+     }
+ 
+     // Apply temporary connected status to the real controller
+@@ -985,10 +985,12 @@ void EmulatedController::SetButton(const Common::Input::CallbackStatus& callback
+         break;
+     }
+ 
+-    const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
+-    const auto& player = Settings::values.players.GetValue()[player_index];
+-    if (player.connected) {
+-        Connect();
++    {
++        std::scoped_lock reconnect_lock{input_reconnect_mutex};
++        const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
++        if (!input_reconnect_blocked && Settings::values.players.GetValue()[player_index].connected) {
++            Connect();
++        }
+     }
+ 
+     TriggerOnChange(ControllerTriggerType::Button, true);
+@@ -1809,6 +1811,15 @@ NpadStyleIndex EmulatedController::GetNpadStyleIndex(bool get_temporary_value) c
+     return npad_type;
+ }
+ 
++void EmulatedController::CommitNpadStyleIndex(NpadStyleIndex style) {
++    original_npad_type.store(style);
++}
++
++void EmulatedController::SetInputReconnectBlocked(bool blocked) {
++    std::scoped_lock reconnect_lock{input_reconnect_mutex};
++    input_reconnect_blocked = blocked;
++}
++
+ void EmulatedController::SetNpadStyleIndex(NpadStyleIndex npad_type_) {
+     auto trigger_guard = SCOPE_GUARD {
+         TriggerOnChange(ControllerTriggerType::Type, !is_configuring);
+diff --git a/src/hid_core/frontend/emulated_controller.h b/src/hid_core/frontend/emulated_controller.h
+--- a/src/hid_core/frontend/emulated_controller.h
++++ b/src/hid_core/frontend/emulated_controller.h
+@@ -215,6 +215,8 @@ class EmulatedController {
+ 
+     /// Sets the NpadStyleIndex for this controller
+     void SetNpadStyleIndex(NpadStyleIndex npad_type_);
++    void CommitNpadStyleIndex(NpadStyleIndex style);
++    void SetInputReconnectBlocked(bool blocked);
+ 
+     /**
+      * Gets the NpadStyleIndex for this controller
+@@ -654,6 +656,8 @@ class EmulatedController {
+     /// before any other lock of the controller or of an input engine. A controller callback must
+     /// not load input: it would wait on this lock while its own loader holds it.
+     std::mutex load_mutex;
++    std::mutex input_reconnect_mutex;
++    bool input_reconnect_blocked{};
+     /// Guards which devices motion_devices and output_devices hold (not the devices' state), for
+     /// the threads that call them. Never held while a device is called or destroyed.
+     mutable std::mutex device_mutex;
+diff --git a/src/input_common/CMakeLists.txt b/src/input_common/CMakeLists.txt
+--- a/src/input_common/CMakeLists.txt
++++ b/src/input_common/CMakeLists.txt
+@@ -6,6 +6,8 @@
+ add_library(input_common STATIC
+     drivers/camera.cpp
+     drivers/camera.h
++    drivers/joycon2link.cpp
++    drivers/joycon2link.h
+     drivers/keyboard.cpp
+     drivers/keyboard.h
+     drivers/mouse.cpp
+@@ -20,6 +22,7 @@ add_library(input_common STATIC
+     drivers/virtual_amiibo.h
+     drivers/virtual_gamepad.cpp
+     drivers/virtual_gamepad.h
++    helpers/joycon2link_wire.h
+     helpers/stick_from_buttons.cpp
+     helpers/stick_from_buttons.h
+     helpers/touch_from_buttons.cpp
+diff --git a/src/input_common/drivers/joycon2link.cpp b/src/input_common/drivers/joycon2link.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/input_common/drivers/joycon2link.cpp
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include <chrono>
++#include <cstdlib>
++#include <string_view>
++#include <boost/asio.hpp>
++#include "common/logging.h"
++#include "common/settings.h"
++#include "input_common/drivers/joycon2link.h"
++#include "input_common/helpers/joycon2link_wire.h"
++
++namespace InputCommon {
++namespace {
++
++using namespace std::chrono_literals;
++using Settings::NativeButton::Values;
++struct ButtonBinding {
++    Values button;
++    unsigned bit;
++};
++
++constexpr std::array left_buttons{
++    ButtonBinding{Values::Minus, 8}, ButtonBinding{Values::LStick, 11},
++    ButtonBinding{Values::Screenshot, 13}, ButtonBinding{Values::DDown, 16},
++    ButtonBinding{Values::DUp, 17}, ButtonBinding{Values::DRight, 18},
++    ButtonBinding{Values::DLeft, 19}, ButtonBinding{Values::SRLeft, 20},
++    ButtonBinding{Values::SLLeft, 21}, ButtonBinding{Values::L, 22}, ButtonBinding{Values::ZL, 23},
++};
++constexpr std::array right_buttons{
++    ButtonBinding{Values::Y, 0}, ButtonBinding{Values::X, 1}, ButtonBinding{Values::B, 2},
++    ButtonBinding{Values::A, 3}, ButtonBinding{Values::SRRight, 4}, ButtonBinding{Values::SLRight, 5},
++    ButtonBinding{Values::R, 6}, ButtonBinding{Values::ZR, 7}, ButtonBinding{Values::Plus, 9},
++    ButtonBinding{Values::RStick, 10}, ButtonBinding{Values::Home, 12},
++};
++
++std::span<const ButtonBinding> Buttons(int side) {
++    return side == 0 ? std::span<const ButtonBinding>{left_buttons}
++                     : std::span<const ButtonBinding>{right_buttons};
++}
++
++// Keep these physical inputs separate from the console's default button mapping.
++constexpr int grip_button_ids[] = {0x100, 0x101};
++constexpr std::uint32_t grip_button_masks[] = {1u << 25, 1u << 24};
++
++PadIdentifier Identifier(int side) {
++    const auto guid = side == 0 ? Common::UUID{"4a324c4b-0000-0000-0000-000000000001"}
++                                : Common::UUID{"4a324c4b-0000-0000-0000-000000000002"};
++    return {.guid = guid, .port = 0, .pad = static_cast<std::size_t>(side)};
++}
++
++} // namespace
++
++void NotifyJoyCon2LinkLayout(bool split) {
++    using boost::asio::ip::udp;
++    boost::asio::io_context context;
++    udp::socket socket{context};
++    boost::system::error_code error;
++    socket.open(udp::v4(), error);
++    if (error) {
++        return;
++    }
++    socket.non_blocking(true, error);
++    if (error) {
++        return;
++    }
++    const std::array<std::uint8_t, 6> packet{'J', '2', 'L', 'F', 1,
++                                            static_cast<std::uint8_t>(split)};
++    socket.send_to(boost::asio::buffer(packet),
++                   {boost::asio::ip::address_v4::loopback(), 26772}, 0, error);
++}
++
++JoyCon2Link::JoyCon2Link(std::string engine) : InputEngine(std::move(engine)) {
++    for (int side = 0; side < 2; ++side) {
++        const auto id = Identifier(side);
++        PreSetController(id);
++        for (const auto& binding : Buttons(side)) {
++            PreSetButton(id, static_cast<int>(binding.button));
++        }
++        PreSetButton(id, grip_button_ids[side]);
++        PreSetAxis(id, 0);
++        PreSetAxis(id, 1);
++        PreSetMotion(id, 0);
++    }
++    const char* enabled = std::getenv("LICHII_JOYCON2LINK");
++    if (Settings::values.enable_joycon2link_direct.GetValue() ||
++        (enabled != nullptr && std::string_view{enabled} == "1")) {
++        reader = std::jthread([this](std::stop_token stop) { Run(stop); });
++    }
++}
++
++Common::Input::ButtonNames JoyCon2Link::GetUIName(const Common::ParamPackage& params) const {
++    using Common::Input::ButtonNames;
++    const int button = params.Get("button", -1);
++    if (button == grip_button_ids[0]) {
++        return ButtonNames::ButtonGL;
++    }
++    if (button == grip_button_ids[1]) {
++        return ButtonNames::ButtonGR;
++    }
++    return InputEngine::GetUIName(params);
++}
++
++Common::ParamPackage JoyCon2Link::Binding(int side) const {
++    return {{"engine", GetEngineName()}, {"guid", Identifier(side).guid.RawString()},
++            {"port", "0"}, {"pad", std::to_string(side)}};
++}
++
++std::vector<Common::ParamPackage> JoyCon2Link::GetInputDevices() const {
++    if (!available.load()) {
++        return {};
++    }
++    auto left = Binding(0);
++    auto right = Binding(1);
++    left.Set("display", "JoyCon2Link Direct (Left)");
++    right.Set("display", "JoyCon2Link Direct (Right)");
++    auto pair = left;
++    pair.Set("pad", 2);
++    pair.Set("guid2", right.Get("guid", ""));
++    pair.Set("display", "JoyCon2Link Direct (Dual)");
++    return {std::move(left), std::move(right), std::move(pair)};
++}
++
++ButtonMapping JoyCon2Link::GetButtonMappingForDevice(const Common::ParamPackage& params) {
++    const int side = params.Get("pad", -1);
++    if (side < 0 || side > 2) {
++        return {};
++    }
++    ButtonMapping mapping;
++    for (int hand = 0; hand < 2; ++hand) {
++        if (side != 2 && side != hand) {
++            continue;
++        }
++        for (const auto& binding : Buttons(hand)) {
++            auto param = Binding(hand);
++            param.Set("button", static_cast<int>(binding.button));
++            mapping.emplace(binding.button, std::move(param));
++        }
++    }
++    return mapping;
++}
++
++AnalogMapping JoyCon2Link::GetAnalogMappingForDevice(const Common::ParamPackage& params) {
++    const int side = params.Get("pad", -1);
++    if (side < 0 || side > 2) {
++        return {};
++    }
++    AnalogMapping mapping;
++    for (int hand = 0; hand < 2; ++hand) {
++        if (side == 2 || side == hand) {
++            auto param = Binding(hand);
++            param.Set("axis_x", 0);
++            param.Set("axis_y", 1);
++            mapping.emplace(hand == 0 ? Settings::NativeAnalog::LStick :
++                                          Settings::NativeAnalog::RStick, std::move(param));
++        }
++    }
++    return mapping;
++}
++
++MotionMapping JoyCon2Link::GetMotionMappingForDevice(const Common::ParamPackage& params) {
++    const int side = params.Get("pad", -1);
++    if (side < 0 || side > 2) {
++        return {};
++    }
++    MotionMapping mapping;
++    for (int hand = 0; hand < 2; ++hand) {
++        if (side == 2 || side == hand) {
++            auto param = Binding(hand);
++            param.Set("motion", 0);
++            mapping.emplace(hand == 0 ? Settings::NativeMotion::MotionLeft :
++                                          Settings::NativeMotion::MotionRight, std::move(param));
++        }
++    }
++    return mapping;
++}
++
++void JoyCon2Link::Run(std::stop_token stop) {
++    using boost::asio::ip::udp;
++    using Clock = std::chrono::steady_clock;
++    boost::asio::io_context context;
++    udp::socket socket{context};
++    boost::system::error_code error;
++    socket.open(udp::v4(), error);
++    if (!error) {
++        socket.bind({boost::asio::ip::address_v4::loopback(), 26771}, error);
++    }
++    if (!error) {
++        socket.non_blocking(true, error);
++    }
++    if (error) {
++        LOG_ERROR(Input, "JoyCon2Link Direct socket setup failed: {}", error.message());
++        return;
++    }
++    available.store(true);
++    struct State {
++        Clock::time_point received{};
++        std::uint64_t timestamp{};
++        bool connected{};
++    };
++    std::array<State, 2> hands{};
++    const auto neutral = [&](int side) {
++        ResetControllerInput(Identifier(side));
++    };
++    while (!stop.stop_requested()) {
++        // Bound the drain so disconnect timeouts and shutdown can run under load.
++        for (int i = 0; i < 64; ++i) {
++            std::array<std::uint8_t, 53> bytes{};
++            udp::endpoint sender;
++            const auto size = socket.receive_from(boost::asio::buffer(bytes), sender, 0, error);
++            if (error) {
++                break;
++            }
++            const auto report = JoyCon2LinkWire::Decode(std::span{bytes}.first(size));
++            if (!report) {
++                continue;
++            }
++            auto& hand = hands[report->side];
++            if (hand.connected && report->timestamp <= hand.timestamp) {
++                continue;
++            }
++            const auto delta = hand.connected ? report->timestamp - hand.timestamp : 0;
++            hand = {Clock::now(), report->timestamp, report->connected};
++            if (!report->connected) {
++                neutral(report->side);
++                continue;
++            }
++            const auto id = Identifier(report->side);
++            for (const auto& binding : Buttons(report->side)) {
++                SetButton(id, static_cast<int>(binding.button),
++                          (report->buttons & (1u << binding.bit)) != 0);
++            }
++            SetButton(id, grip_button_ids[report->side],
++                      (report->buttons & grip_button_masks[report->side]) != 0);
++            const auto& a = report->axes;
++            SetAxis(id, 0, a[0]);
++            // The sender uses positive-down wire Y. The input engine uses positive-up.
++            SetAxis(id, 1, -a[1]);
++            if (report->has_motion) {
++                SetMotion(id, 0, {a[2], a[3], a[4], a[5], a[6], a[7], delta <= 50000 ? delta : 0});
++            } else {
++                SetMotion(id, 0, {});
++            }
++        }
++        const auto now = Clock::now();
++        for (int side = 0; side < 2; ++side) {
++            auto& hand = hands[static_cast<std::size_t>(side)];
++            if (hand.connected && now - hand.received > 250ms) {
++                hand = {};
++                neutral(side);
++            }
++        }
++        std::this_thread::sleep_for(2ms);
++    }
++    available.store(false);
++}
++
++} // namespace InputCommon
+diff --git a/src/input_common/drivers/joycon2link.h b/src/input_common/drivers/joycon2link.h
+new file mode 100644
+--- /dev/null
++++ b/src/input_common/drivers/joycon2link.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <thread>
++#include "input_common/input_engine.h"
++
++namespace InputCommon {
++
++void NotifyJoyCon2LinkLayout(bool split);
++
++class JoyCon2Link final : public InputEngine {
++public:
++    explicit JoyCon2Link(std::string engine);
++    std::vector<Common::ParamPackage> GetInputDevices() const override;
++    ButtonMapping GetButtonMappingForDevice(const Common::ParamPackage& params) override;
++    AnalogMapping GetAnalogMappingForDevice(const Common::ParamPackage& params) override;
++    MotionMapping GetMotionMappingForDevice(const Common::ParamPackage& params) override;
++    Common::Input::ButtonNames GetUIName(const Common::ParamPackage& params) const override;
++
++private:
++    void Run(std::stop_token stop);
++    Common::ParamPackage Binding(int side) const;
++
++    std::atomic<bool> available{};
++    std::jthread reader;
++};
++
++} // namespace InputCommon
+\ No newline at end of file
+diff --git a/src/input_common/helpers/joycon2link_wire.h b/src/input_common/helpers/joycon2link_wire.h
+new file mode 100644
+--- /dev/null
++++ b/src/input_common/helpers/joycon2link_wire.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <array>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <optional>
++#include <span>
++
++namespace InputCommon::JoyCon2LinkWire {
++
++// J2LK v1, 52 little-endian bytes: magic, version, side (0=L, 1=R), flags,
++// reserved, monotonic us, native button mask, stick XY, gyro XYZ, accel XYZ.
++// Flag 0 means connected; flag 1 means motion is present. Motion is already
++// in the native input engine's body frame, in turns/s and g.
++struct Report {
++    std::uint8_t side{};
++    bool connected{};
++    bool has_motion{};
++    std::uint64_t timestamp{};
++    std::uint32_t buttons{};
++    std::array<float, 8> axes{};
++};
++
++inline std::optional<Report> Decode(std::span<const std::uint8_t> bytes) {
++    if (bytes.size() != 52 || bytes[0] != 'J' || bytes[1] != '2' ||
++        bytes[2] != 'L' || bytes[3] != 'K' || bytes[4] != 1 || bytes[5] > 1 ||
++        bytes[6] > 3 || bytes[7] != 0) {
++        return std::nullopt;
++    }
++    const auto word = [&](std::size_t at) {
++        return std::uint32_t{bytes[at]} | (std::uint32_t{bytes[at + 1]} << 8) |
++               (std::uint32_t{bytes[at + 2]} << 16) | (std::uint32_t{bytes[at + 3]} << 24);
++    };
++    Report report{
++        .side = bytes[5],
++        .connected = (bytes[6] & 1) != 0,
++        .has_motion = (bytes[6] & 2) != 0,
++        .timestamp = std::uint64_t{word(8)} | (std::uint64_t{word(12)} << 32),
++        .buttons = word(16),
++    };
++    for (std::size_t i = 0; i < report.axes.size(); ++i) {
++        report.axes[i] = std::bit_cast<float>(word(20 + i * 4));
++        if (!std::isfinite(report.axes[i]) ||
++            std::abs(report.axes[i]) > (i < 2 ? 1.0f : 32.0f)) {
++            return std::nullopt;
++        }
++    }
++    return report;
++}
++
++} // namespace InputCommon::JoyCon2LinkWire
+\ No newline at end of file
+diff --git a/src/input_common/main.cpp b/src/input_common/main.cpp
+--- a/src/input_common/main.cpp
++++ b/src/input_common/main.cpp
+@@ -8,6 +8,7 @@
+ #include "common/input.h"
+ #include "common/param_package.h"
+ #include "input_common/drivers/camera.h"
++#include "input_common/drivers/joycon2link.h"
+ #include "input_common/drivers/keyboard.h"
+ #include "input_common/drivers/mouse.h"
+ #include "input_common/drivers/tas_input.h"
+@@ -83,6 +84,7 @@ struct InputSubsystem::Impl {
+         RegisterEngine("gcpad", gcadapter);
+ #endif
+         RegisterEngine("cemuhookudp", udp_client);
++        RegisterEngine("joycon2link", joycon2link);
+         RegisterEngine("tas", tas_input);
+         RegisterEngine("camera", camera);
+ #ifdef __ANDROID__
+@@ -116,6 +118,7 @@ struct InputSubsystem::Impl {
+ #ifdef ENABLE_LIBUSB
+         UnregisterEngine(gcadapter);
+ #endif
++        UnregisterEngine(joycon2link);
+         UnregisterEngine(udp_client);
+         UnregisterEngine(tas_input);
+         UnregisterEngine(camera);
+@@ -152,6 +155,8 @@ struct InputSubsystem::Impl {
+         auto gcadapter_devices = gcadapter->GetInputDevices();
+         devices.insert(devices.end(), gcadapter_devices.begin(), gcadapter_devices.end());
+ #endif
++        auto direct_devices = joycon2link->GetInputDevices();
++        devices.insert(devices.end(), direct_devices.begin(), direct_devices.end());
+         auto udp_devices = udp_client->GetInputDevices();
+         devices.insert(devices.end(), udp_devices.begin(), udp_devices.end());
+ #ifdef HAVE_SDL3
+@@ -189,6 +194,9 @@ struct InputSubsystem::Impl {
+         if (engine == udp_client->GetEngineName()) {
+             return udp_client;
+         }
++        if (engine == joycon2link->GetEngineName()) {
++            return joycon2link;
++        }
+ #ifdef HAVE_SDL3
+         if (engine == sdl->GetEngineName()) {
+             return sdl;
+@@ -258,6 +266,9 @@ struct InputSubsystem::Impl {
+ 
+     bool IsController(const Common::ParamPackage& params) {
+         const std::string engine = params.Get("engine", "");
++        if (engine == joycon2link->GetEngineName()) {
++            return true;
++        }
+         if (engine == mouse->GetEngineName()) {
+             return true;
+         }
+@@ -310,6 +321,7 @@ struct InputSubsystem::Impl {
+         gcadapter->BeginConfiguration();
+ #endif
+         udp_client->BeginConfiguration();
++        joycon2link->BeginConfiguration();
+ #ifdef HAVE_SDL3
+         sdl->BeginConfiguration();
+         joycon->BeginConfiguration();
+@@ -326,6 +338,7 @@ struct InputSubsystem::Impl {
+         gcadapter->EndConfiguration();
+ #endif
+         udp_client->EndConfiguration();
++        joycon2link->EndConfiguration();
+ #ifdef HAVE_SDL3
+         sdl->EndConfiguration();
+         joycon->EndConfiguration();
+@@ -351,6 +364,7 @@ struct InputSubsystem::Impl {
+     std::shared_ptr<TouchScreen> touch_screen;
+     std::shared_ptr<TasInput::Tas> tas_input;
+     std::shared_ptr<CemuhookUDP::UDPClient> udp_client;
++    std::shared_ptr<JoyCon2Link> joycon2link;
+     std::shared_ptr<Camera> camera;
+     std::shared_ptr<VirtualAmiibo> virtual_amiibo;
+     std::shared_ptr<VirtualGamepad> virtual_gamepad;
+diff --git a/src/lichii/configuration/configure_dialog.cpp b/src/lichii/configuration/configure_dialog.cpp
+--- a/src/lichii/configuration/configure_dialog.cpp
++++ b/src/lichii/configuration/configure_dialog.cpp
+@@ -888,7 +888,8 @@ void ConfigureDialog::SetupControls(int controls) {
+         sections.append({chip,
+                          {},
+                          0,
+-                         {key("connected"), key("type"), key("device"), key("profile"), key("map")},
++                         {key("connected"), key("type"), key("device"), key("direct_joycons"),
++                          key("profile"), key("map")},
+                          chip});
+         sections.append({tr("Vibration"),
+                          {},
+@@ -933,6 +934,8 @@ void ConfigureDialog::SetupControls(int controls) {
+                       QStringLiteral("controller_navigation|%1").arg(tr("Controller navigation")),
+                       QStringLiteral("enable_joycon_driver|%1|%2")
+                           .arg(tr("Direct Joy-Con driver"), tr("Requires restarting Lichii")),
++                      QStringLiteral("enable_joycon2link_direct|%1|%2")
++                          .arg(tr("JoyCon2Link Direct"), tr("Requires restarting Lichii")),
+                       QStringLiteral("enable_procon_driver|%1|%2")
+                           .arg(tr("Direct Pro Controller driver"),
+                                tr("Experimental. Requires restarting Lichii.")),
+@@ -1233,6 +1236,7 @@ void ConfigureDialog::BuildShortcuts(int general) {
+         {QStringLiteral("Toggle Mouse Panning"), 0},
+         {QStringLiteral("Change Adapting Filter"), 1},
+         {QStringLiteral("Change Docked Mode"), 1},
++        {QStringLiteral("Toggle JoyCon2Link Join/Split"), 1},
+         {QStringLiteral("Change GPU Mode"), 1},
+         {QStringLiteral("Toggle Framerate Limit"), 1},
+         {QStringLiteral("Toggle Turbo Speed"), 1},
+@@ -2183,6 +2187,12 @@ void ConfigureDialog::BuildControls(int category) {
+             SettingsPage::BindCombo(device, {}, {}, [player = input_tab->Player(i)] {
+                 emit player->RefreshInputDevices();
+             }));
++        if (i == 0) {
++            if (auto* actions = input_tab->DirectJoyConActions()) {
++                settings_page->AddAdvancedRow(category, key("direct_joycons"), tr("JoyCon2Link Direct"),
++                                              {}, actions);
++            }
++        }
+         settings_page->AddAdvancedRow(category, key("profile"), tr("Profile"), {},
+                                       SettingsPage::BindCombo(profile, tr("None")));
+         auto* map_buttons = SettingsPage::Manage();
+diff --git a/src/lichii/configuration/configure_input.cpp b/src/lichii/configuration/configure_input.cpp
+--- a/src/lichii/configuration/configure_input.cpp
++++ b/src/lichii/configuration/configure_input.cpp
+@@ -5,6 +5,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include "input_common/drivers/joycon2link.h"
+ #include <memory>
+ #include <thread>
+ 
+@@ -205,11 +206,53 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
+         CallConfigureDialog<ConfigureMotionTouch>(*this, input_subsystem);
+     });
+ 
++    const bool can_join = player_controllers[0]->CanSelectDirectJoyCon(2);
++    const bool can_split = max_players >= 2 && player_controllers[0]->CanSelectDirectJoyCon(0) &&
++                           player_controllers[1]->CanSelectDirectJoyCon(1);
++    if (can_join || can_split) {
++        direct_joycon_actions = new QWidget(this);
++        direct_joycon_actions->setProperty("spotlightTransparent", true);
++    }
++    auto* direct_controls = direct_joycon_actions ? new QHBoxLayout(direct_joycon_actions) : nullptr;
++    if (direct_controls) {
++        direct_controls->setContentsMargins(0, 0, 0, 0);
++        ui->verticalLayout_5->insertWidget(0, direct_joycon_actions);
++    }
++    if (can_join) {
++        auto* join = new Spotlight::PillButton(tr("Join Joy-Cons on P1"), {});
++        direct_controls->addWidget(join);
++        connect(join, &QAbstractButton::clicked, this, [this] {
++            if (!player_controllers[0]->CanSelectDirectJoyCon(2)) {
++                return;
++            }
++            player_controllers[0]->SelectDirectJoyCon(2);
++            connected_controller_checkboxes[0]->setChecked(true);
++            if (player_controllers[1]->UsesDirectJoyCon()) {
++                PropagatePlayerNumberChanged(1, false);
++            }
++        });
++    }
++    if (can_split) {
++        auto* split = new Spotlight::PillButton(tr("Split Joy-Cons across P1 and P2"), {});
++        direct_controls->addWidget(split);
++        connect(split, &QAbstractButton::clicked, this, [this] {
++            if (!player_controllers[0]->CanSelectDirectJoyCon(0) ||
++                !player_controllers[1]->CanSelectDirectJoyCon(1)) {
++                return;
++            }
++            player_controllers[0]->SelectDirectJoyCon(0);
++            player_controllers[1]->SelectDirectJoyCon(1);
++            connected_controller_checkboxes[0]->setChecked(true);
++            connected_controller_checkboxes[1]->setChecked(true);
++        });
++    }
++
+     connect(ui->buttonClearAll, &QPushButton::clicked, [this] { ClearAll(); });
+     connect(ui->buttonRestoreDefaults, &QPushButton::clicked, [this] { RestoreDefaults(); });
+ 
+     RetranslateUI();
+     LoadConfiguration();
++    last_applied_direct_split = AppliedDirectSplit();
+ }
+ 
+ void ConfigureInput::PropagatePlayerNumberChanged(size_t player_index, bool checked,
+@@ -252,6 +295,10 @@ ConfigureInputPlayer* ConfigureInput::Player(std::size_t player) const {
+     return player_controllers[player];
+ }
+ 
++QWidget* ConfigureInput::DirectJoyConActions() const {
++    return direct_joycon_actions;
++}
++
+ QWidget* ConfigureInput::MappingPage() {
+     if (mapping_page != nullptr) {
+         return mapping_page;
+@@ -330,6 +377,31 @@ void ConfigureInput::ApplyConfiguration() {
+     Settings::values.vibration_enabled.SetValue(ui->vibrationGroup->isChecked());
+     Settings::values.motion_enabled.SetValue(ui->motionGroup->isChecked());
+     Settings::values.players.SetGlobal(was_global);
++
++    const auto applied_split = AppliedDirectSplit();
++    if (applied_split && applied_split != last_applied_direct_split) {
++        InputCommon::NotifyJoyCon2LinkLayout(*applied_split);
++    }
++    last_applied_direct_split = applied_split;
++}
++
++std::optional<bool> ConfigureInput::AppliedDirectSplit() const {
++    const auto* p1 = system.HIDCore().GetEmulatedControllerByIndex(0);
++    if (!p1->IsConnected(false) || !player_controllers[0]->UsesDirectJoyCon()) {
++        return std::nullopt;
++    }
++    using Style = Core::HID::NpadStyleIndex;
++    const auto p1_style = p1->GetNpadStyleIndex(false);
++    if (p1_style == Style::JoyconDual) {
++        return false;
++    }
++    const auto* p2 = system.HIDCore().GetEmulatedControllerByIndex(1);
++    if (p1_style == Style::JoyconLeft && p2->IsConnected(false) &&
++        p2->GetNpadStyleIndex(false) == Style::JoyconRight &&
++        player_controllers[1]->UsesDirectJoyCon()) {
++        return true;
++    }
++    return std::nullopt;
+ }
+ 
+ void ConfigureInput::RestoreConfiguration() {
+diff --git a/src/lichii/configuration/configure_input.h b/src/lichii/configuration/configure_input.h
+--- a/src/lichii/configuration/configure_input.h
++++ b/src/lichii/configuration/configure_input.h
+@@ -8,6 +8,7 @@
+ 
+ #include <array>
+ #include <memory>
++#include <optional>
+ 
+ #include <QKeyEvent>
+ #include <QList>
+@@ -62,6 +63,7 @@ class ConfigureInput : public QWidget {
+     QTabWidget* PlayerTabs() const;
+     QCheckBox* PlayerConnected(std::size_t player) const;
+     ConfigureInputPlayer* Player(std::size_t player) const;
++    QWidget* DirectJoyConActions() const;
+ 
+     /// The Map buttons page (Paper: controls-map-buttons): the player picker over the player pages,
+     /// each with the console row under it. Built on the first call.
+@@ -88,6 +90,7 @@ class ConfigureInput : public QWidget {
+     /// Load configuration settings.
+     void LoadConfiguration();
+     void LoadPlayerControllerIndices();
++    std::optional<bool> AppliedDirectSplit() const;
+ 
+     /// Restore all buttons to their default values.
+     void RestoreDefaults();
+@@ -104,6 +107,8 @@ class ConfigureInput : public QWidget {
+     ConfigureMicrophone* microphone = nullptr;
+     Spotlight::SegmentedControl* console_mode = nullptr;
+     QWidget* mapping_page = nullptr;
++    QWidget* direct_joycon_actions = nullptr;
++    std::optional<bool> last_applied_direct_split;
+     std::size_t player_count = 8;
+ 
+     Core::System& system;
+diff --git a/src/lichii/configuration/configure_input_advanced.cpp b/src/lichii/configuration/configure_input_advanced.cpp
+--- a/src/lichii/configuration/configure_input_advanced.cpp
++++ b/src/lichii/configuration/configure_input_advanced.cpp
+@@ -152,6 +152,7 @@ void ConfigureInputAdvanced::ApplyConfiguration() {
+     Settings::values.enable_ring_controller = ui->enable_ring_controller->isChecked();
+     Settings::values.enable_ir_sensor = ui->enable_ir_sensor->isChecked();
+     Settings::values.enable_joycon_driver = ui->enable_joycon_driver->isChecked();
++    Settings::values.enable_joycon2link_direct = ui->enable_joycon2link_direct->isChecked();
+     Settings::values.enable_procon_driver = ui->enable_procon_driver->isChecked();
+     Settings::values.random_amiibo_id = ui->random_amiibo_id->isChecked();
+ }
+@@ -191,6 +192,7 @@ void ConfigureInputAdvanced::LoadConfiguration() {
+     ui->enable_ring_controller->setChecked(Settings::values.enable_ring_controller.GetValue());
+     ui->enable_ir_sensor->setChecked(Settings::values.enable_ir_sensor.GetValue());
+     ui->enable_joycon_driver->setChecked(Settings::values.enable_joycon_driver.GetValue());
++    ui->enable_joycon2link_direct->setChecked(Settings::values.enable_joycon2link_direct.GetValue());
+     ui->enable_procon_driver->setChecked(Settings::values.enable_procon_driver.GetValue());
+     ui->random_amiibo_id->setChecked(Settings::values.random_amiibo_id.GetValue());
+ 
+diff --git a/src/lichii/configuration/configure_input_advanced.ui b/src/lichii/configuration/configure_input_advanced.ui
+--- a/src/lichii/configuration/configure_input_advanced.ui
++++ b/src/lichii/configuration/configure_input_advanced.ui
+@@ -2754,6 +2754,16 @@
+                        </property>
+                      </widget>
+                    </item>
++                   <item row="12" column="0">
++                     <widget class="QCheckBox" name="enable_joycon2link_direct">
++                       <property name="text">
++                         <string>Enable JoyCon2Link Direct</string>
++                       </property>
++                       <property name="toolTip">
++                         <string>Requires restarting Lichii</string>
++                       </property>
++                     </widget>
++                   </item>
+                    <item row="6" column="0">
+                       <widget class="QCheckBox" name="enable_procon_driver">
+                        <property name="toolTip">
+diff --git a/src/lichii/configuration/configure_input_player.cpp b/src/lichii/configuration/configure_input_player.cpp
+--- a/src/lichii/configuration/configure_input_player.cpp
++++ b/src/lichii/configuration/configure_input_player.cpp
+@@ -107,6 +107,10 @@ QString GetButtonName(Common::Input::ButtonNames button_name) {
+         return QObject::tr("Minus");
+     case Common::Input::ButtonNames::ButtonHome:
+         return QObject::tr("Home");
++    case Common::Input::ButtonNames::ButtonGL:
++        return QObject::tr("GL");
++    case Common::Input::ButtonNames::ButtonGR:
++        return QObject::tr("GR");
+     case Common::Input::ButtonNames::ButtonCapture:
+         return QObject::tr("Capture");
+     case Common::Input::ButtonNames::L1:
+@@ -1052,6 +1056,8 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
+     if (debug) {
+         ui->buttonScreenshot->setEnabled(false);
+         ui->buttonHome->setEnabled(false);
++        index_controller_type_pairs.emplace_back(ui->comboControllerType->count(),
++                                                 Core::HID::NpadStyleIndex::Fullkey);
+         ui->comboControllerType->addItem(tr("Pro Controller"));
+     } else {
+         SetConnectableControllers();
+@@ -1767,11 +1773,65 @@ void ConfigureInputPlayer::UpdateControllerButtonNames() {
+     }
+ }
+ 
++namespace {
++Core::HID::NpadStyleIndex DirectJoyConStyle(int pad) {
++    constexpr std::array styles{Core::HID::NpadStyleIndex::JoyconLeft,
++                               Core::HID::NpadStyleIndex::JoyconRight,
++                               Core::HID::NpadStyleIndex::JoyconDual};
++    return styles.at(static_cast<std::size_t>(pad));
++}
++} // namespace
++
++int ConfigureInputPlayer::DirectJoyConDeviceIndex(int pad) const {
++    const auto it = std::find_if(input_devices.begin(), input_devices.end(),
++                                 [pad](const auto& device) {
++        return device.Get("engine", "") == "joycon2link" && device.Get("pad", -1) == pad;
++    });
++    return it == input_devices.end() ? -1 : static_cast<int>(it - input_devices.begin());
++}
++
++bool ConfigureInputPlayer::CanSelectDirectJoyCon(int pad) const {
++    return DirectJoyConDeviceIndex(pad) >= 0 &&
++           GetIndexFromControllerType(DirectJoyConStyle(pad)) >= 0;
++}
++
++void ConfigureInputPlayer::SelectDirectJoyCon(int pad) {
++    if (CanSelectDirectJoyCon(pad)) {
++        ui->comboDevices->setCurrentIndex(DirectJoyConDeviceIndex(pad));
++        UpdateMappingWithDefaults();
++    }
++}
++
++bool ConfigureInputPlayer::UsesDirectJoyCon() const {
++    const auto devices = emulated_controller->GetMappedDevices();
++    return !devices.empty() && std::all_of(devices.begin(), devices.end(), [](const auto& device) {
++        return device.Get("engine", "") == "joycon2link";
++    });
++}
++
+ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
+     if (ui->comboDevices->currentIndex() == 0) {
+         return;
+     }
+ 
++    const auto& device = input_devices[ui->comboDevices->currentIndex()];
++    if (device.Get("engine", "") == "joycon2link") {
++        const int pad = device.Get("pad", -1);
++        if (pad < 0 || pad > 2) {
++            UpdateUI();
++            return;
++        }
++        int style_index = GetIndexFromControllerType(DirectJoyConStyle(pad));
++        if (pad == 2 && style_index < 0) {
++            style_index = GetIndexFromControllerType(Core::HID::NpadStyleIndex::Fullkey);
++        }
++        if (style_index < 0) {
++            UpdateUI();
++            return;
++        }
++        ui->comboControllerType->setCurrentIndex(style_index);
++    }
++
+     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
+         const auto* const button = button_map[button_id];
+         if (button == nullptr) {
+@@ -1832,7 +1892,6 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
+     }
+ 
+     // Reset controller bindings
+-    const auto& device = input_devices[ui->comboDevices->currentIndex()];
+     auto button_mappings = input_subsystem->GetButtonMappingForDevice(device);
+     auto analog_mappings = input_subsystem->GetAnalogMappingForDevice(device);
+     auto motion_mappings = input_subsystem->GetMotionMappingForDevice(device);
+diff --git a/src/lichii/configuration/configure_input_player.h b/src/lichii/configuration/configure_input_player.h
+--- a/src/lichii/configuration/configure_input_player.h
++++ b/src/lichii/configuration/configure_input_player.h
+@@ -86,6 +86,10 @@ class ConfigureInputPlayer : public QWidget {
+     /// Update the input devices combobox.
+     void UpdateInputDeviceCombobox();
+ 
++    bool CanSelectDirectJoyCon(int pad) const;
++    void SelectDirectJoyCon(int pad);
++    bool UsesDirectJoyCon() const;
++
+     /// Updates the list of controller profiles.
+     void UpdateInputProfiles();
+ 
+@@ -155,6 +159,7 @@ class ConfigureInputPlayer : public QWidget {
+ 
+     /// Update UI to reflect current configuration.
+     void UpdateUI();
++    int DirectJoyConDeviceIndex(int pad) const;
+ 
+     /// Puts the right column beside the controller, or under the left one when the page is narrow.
+     void ArrangeColumns();
+diff --git a/src/lichii/hotkeys.cpp b/src/lichii/hotkeys.cpp
+--- a/src/lichii/hotkeys.cpp
++++ b/src/lichii/hotkeys.cpp
+@@ -205,13 +205,12 @@ void ControllerShortcut::ControllerUpdateEvent(Core::HID::ControllerTriggerType
+     const u64 player_home_buttons =
+         emulated_controller->GetHomeButtons().raw & button_sequence.home.raw;
+ 
+-    if (player_npad_buttons == button_sequence.npad.raw &&
+-        player_capture_buttons == button_sequence.capture.raw &&
+-        player_home_buttons == button_sequence.home.raw && !active) {
+-        // Force user to press the home or capture button again
+-        active = true;
++    const bool matches = player_npad_buttons == button_sequence.npad.raw &&
++                         player_capture_buttons == button_sequence.capture.raw &&
++                         player_home_buttons == button_sequence.home.raw;
++    const bool activated = matches && !active;
++    active = matches;
++    if (activated) {
+         emit Activated();
+-        return;
+     }
+-    active = false;
+ }
+diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
+--- a/src/lichii/main_window.cpp
++++ b/src/lichii/main_window.cpp
+@@ -7,6 +7,7 @@
+ // Static Qt on macOS doesn't use Vulkan
+ // Other platforms do, and thus have conflicting VulkanMemoryAllocator symbols
+ #include "core/launch_params.h"
++#include "input_common/drivers/joycon2link.h"
+ #if defined(QT_STATICPLUGIN) && !defined(__APPLE__)
+ #undef VMA_IMPLEMENTATION
+ #endif
+@@ -1902,6 +1903,143 @@ void MainWindow::InitializeHotkeys() {
+     });
+     connect_shortcut(QStringLiteral("Change Adapting Filter"), &MainWindow::OnToggleAdaptingFilter);
+     connect_shortcut(QStringLiteral("Change Docked Mode"), &MainWindow::OnToggleDockedMode);
++    connect_shortcut(QStringLiteral("Toggle JoyCon2Link Join/Split"), [this] {
++        auto& hid = QtCommon::system->HIDCore();
++        auto* p1 = hid.GetEmulatedController(Core::HID::NpadIdType::Player1);
++        auto* p2 = hid.GetEmulatedController(Core::HID::NpadIdType::Player2);
++        if (p1->IsConfiguring() || p2->IsConfiguring() || !p1->IsConnected()) {
++            return;
++        }
++        const auto is_direct = [](const auto& devices) {
++            return !devices.empty() && std::all_of(devices.begin(), devices.end(), [](const auto& d) {
++                return d.Get("engine", "") == "joycon2link";
++            });
++        };
++        const auto p1_devices = p1->GetMappedDevices();
++        const bool p2_is_direct = is_direct(p2->GetMappedDevices());
++        if (!is_direct(p1_devices)) {
++            return;
++        }
++        const bool split = p1_devices.size() == 2;
++        const auto supported = hid.GetSupportedStyleTag();
++        if (split ? !(supported.joycon_left && supported.joycon_right)
++                  : !supported.SupportsJoyDual()) {
++            statusBar()->showMessage(tr("This game does not support the requested Joy-Con layout."),
++                                     4000);
++            return;
++        }
++        std::array<Common::ParamPackage, 3> direct_devices;
++        for (auto& device : input_subsystem->GetInputDevices()) {
++            const int pad = device.Get("pad", -1);
++            if (device.Get("engine", "") == "joycon2link" && pad >= 0 && pad < 3) {
++                direct_devices[pad] = std::move(device);
++            }
++        }
++        if (direct_devices[split ? 0 : 2].Get("engine", "").empty() ||
++            (split && direct_devices[1].Get("engine", "").empty())) {
++            return;
++        }
++        const auto bind = [this](auto* controller, const auto& device, auto style) {
++            const auto buttons = input_subsystem->GetButtonMappingForDevice(device);
++            const auto sticks = input_subsystem->GetAnalogMappingForDevice(device);
++            const auto motion = input_subsystem->GetMotionMappingForDevice(device);
++            const auto apply = [](const auto& mapping, int count, auto setter) {
++                using Key = typename std::decay_t<decltype(mapping)>::key_type;
++                for (int i = 0; i < count; ++i) {
++                    const auto entry = mapping.find(static_cast<Key>(i));
++                    setter(i, entry == mapping.end() ? Common::ParamPackage{} : entry->second);
++                }
++            };
++            controller->Disconnect();
++            controller->SetNpadStyleIndex(style);
++            apply(buttons, Settings::NativeButton::NumButtons,
++                  [controller](auto i, auto param) { controller->SetButtonParam(i, std::move(param)); });
++            apply(sticks, Settings::NativeAnalog::NumAnalogs,
++                  [controller](auto i, auto param) { controller->SetStickParam(i, std::move(param)); });
++            apply(motion, Settings::NativeMotion::NumMotions,
++                  [controller](auto i, auto param) { controller->SetMotionParam(i, std::move(param)); });
++            controller->Connect();
++        };
++        using Style = Core::HID::NpadStyleIndex;
++        p1->SetInputReconnectBlocked(true);
++        p2->SetInputReconnectBlocked(true);
++        SCOPE_EXIT {
++            p2->SetInputReconnectBlocked(false);
++            p1->SetInputReconnectBlocked(false);
++        };
++        const bool p2_was_connected = p2->IsConnected();
++        if (p2_was_connected && !p2_is_direct) {
++            return;
++        }
++        struct ControllerLayout {
++            Style style;
++            bool connected;
++            std::array<Common::ParamPackage, Settings::NativeButton::NumButtons> buttons;
++            std::array<Common::ParamPackage, Settings::NativeAnalog::NumAnalogs> sticks;
++            std::array<Common::ParamPackage, Settings::NativeMotion::NumMotions> motion;
++        };
++        const auto snapshot = [](const auto* controller) {
++            ControllerLayout layout{controller->GetNpadStyleIndex(), controller->IsConnected()};
++            for (std::size_t i = 0; i < layout.buttons.size(); ++i) {
++                layout.buttons[i] = controller->GetButtonParam(i);
++            }
++            for (std::size_t i = 0; i < layout.sticks.size(); ++i) {
++                layout.sticks[i] = controller->GetStickParam(i);
++            }
++            for (std::size_t i = 0; i < layout.motion.size(); ++i) {
++                layout.motion[i] = controller->GetMotionParam(i);
++            }
++            return layout;
++        };
++        const auto restore = [](auto* controller, ControllerLayout& layout) {
++            controller->Disconnect();
++            controller->SetNpadStyleIndex(layout.style);
++            for (std::size_t i = 0; i < layout.buttons.size(); ++i) {
++                controller->SetButtonParam(i, std::move(layout.buttons[i]));
++            }
++            for (std::size_t i = 0; i < layout.sticks.size(); ++i) {
++                controller->SetStickParam(i, std::move(layout.sticks[i]));
++            }
++            for (std::size_t i = 0; i < layout.motion.size(); ++i) {
++                controller->SetMotionParam(i, std::move(layout.motion[i]));
++            }
++            if (layout.connected) {
++                controller->Connect();
++            }
++        };
++        auto p1_previous = snapshot(p1);
++        auto p2_previous = split ? std::optional{snapshot(p2)} : std::nullopt;
++        if (split) {
++            bind(p1, direct_devices[0], Style::JoyconLeft);
++            bind(p2, direct_devices[1], Style::JoyconRight);
++        } else {
++            if (p2_was_connected) {
++                p2->Disconnect();
++            }
++            bind(p1, direct_devices[2], Style::JoyconDual);
++        }
++        if (!p1->IsConnected() || (split && !p2->IsConnected())) {
++            restore(p1, p1_previous);
++            if (p2_previous) {
++                restore(p2, *p2_previous);
++            } else if (p2_was_connected) {
++                p2->Connect();
++            }
++            statusBar()->showMessage(tr("Could not apply the requested Joy-Con layout."), 4000);
++            return;
++        }
++        p1->CommitNpadStyleIndex(split ? Style::JoyconLeft : Style::JoyconDual);
++        p1->SaveCurrentConfig();
++        if (split) {
++            p2->CommitNpadStyleIndex(Style::JoyconRight);
++        }
++        if (split || p2_is_direct) {
++            p2->SaveCurrentConfig();
++        }
++        InputCommon::NotifyJoyCon2LinkLayout(split);
++        statusBar()->showMessage(split ? tr("Joy-Cons split across P1 and P2")
++                                       : tr("Joy-Cons joined on P1"), 3000);
++    });
+     connect_shortcut(QStringLiteral("HOME Button"), [this] {
+         if (emulation_running) {
+             QtCommon::system->GetAppletManager().PressHomeButton();
+diff --git a/src/qt_common/config/uisettings.cpp b/src/qt_common/config/uisettings.cpp
+--- a/src/qt_common/config/uisettings.cpp
++++ b/src/qt_common/config/uisettings.cpp
+@@ -30,7 +30,7 @@ namespace UISettings {
+ // This must be in alphabetical order according to action name as it must have the same order as
+ // UISetting::values.shortcuts, which is alphabetically ordered.
+ // clang-format off
+-const std::array<Shortcut, 36> default_hotkeys{{
++const std::array<Shortcut, 37> default_hotkeys{{
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Audio Mute/Unmute")).toStdString(),          QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+M"),  std::string("Home+Dpad_Right"), Qt::WindowShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Audio Volume Down")).toStdString(),          QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("-"),       std::string("Home+Dpad_Down"), Qt::ApplicationShortcut, true}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Audio Volume Up")).toStdString(),            QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("="),       std::string("Home+Dpad_Up"), Qt::ApplicationShortcut, true}},
+@@ -61,6 +61,7 @@ const std::array<Shortcut, 36> default_hotkeys{{
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "TAS Start/Stop")).toStdString(),             QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+F5"), std::string(""), Qt::ApplicationShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Filter Bar")).toStdString(),          QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+F"),  std::string(""), Qt::WindowShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Framerate Limit")).toStdString(),     QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+U"),  std::string("Home+Y"), Qt::ApplicationShortcut, false}},
++    {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle JoyCon2Link Join/Split")).toStdString(), QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string(""), std::string("Left_Stick+Minus"), Qt::ApplicationShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Turbo Speed")).toStdString(),         QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+Z"),  std::string(""), Qt::ApplicationShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Slow Speed")).toStdString(),          QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+X"),  std::string(""), Qt::ApplicationShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Mouse Panning")).toStdString(),       QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+F9"), std::string(""), Qt::ApplicationShortcut, false}},
+diff --git a/src/qt_common/config/uisettings.h b/src/qt_common/config/uisettings.h
+--- a/src/qt_common/config/uisettings.h
++++ b/src/qt_common/config/uisettings.h
+@@ -273,7 +273,7 @@ void SaveWindowState();
+ void RestoreWindowState(std::unique_ptr<QtConfig>& qtConfig);
+ 
+ // sync with uisettings.cpp
+-extern const std::array<Shortcut, 36> default_hotkeys;
++extern const std::array<Shortcut, 37> default_hotkeys;
+ 
+ } // namespace UISettings
+ 

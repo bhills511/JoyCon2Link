@@ -7,6 +7,7 @@ from pathlib import Path
 root = Path(SPECPATH)
 datas = [(str(root / name), ".") for name in ("joycon2link.toml", "LICENSE", "NOTICE")]
 datas.append((str(root / "firmware"), "firmware"))
+datas.append((str(root / "patches"), "patches"))
 binaries = []
 hiddenimports = []
 hiddenimports += collect_submodules('winrt')

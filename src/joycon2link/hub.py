@@ -1469,7 +1469,7 @@ class Hub:
                         "label": self._friendly(live),
                         "address": live.address,
                         "connected": live.connected,
-                        "pc_link": self.cfg.backend == "winrt" and live.source != "hid",
+                        "pc_link": live.source in {"ble", "winrt"},
                         "link_paused": False,
                         "interval_ms": live.interval_ms,
                         "latency": live.latency,
