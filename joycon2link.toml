@@ -1,0 +1,138 @@
+# JoyCon2Link. The window writes this file. Restart is only required for the DSU port and the dongle.
+
+# Empty means any SYNC-advertising Joy-Con. This is an allow-list, unlike [remembered].
+known = [
+
+]
+
+[dongle]
+select = "2357:0604"
+force_rtk = true
+allow_denied = true
+
+[link]
+interval_ms = 7.5
+interval_fallbacks_ms = [11.25, 15.0]
+latency = 0
+supervision_timeout_ms = 2000
+dle_tx_octets = 251
+dle_tx_time_us = 2120
+mtu = 247
+require_sync = true
+feature_gap_s = 0.5
+connect_rumble = true
+stick_offset = "0x0a"
+imu_offset = "0x30"
+
+[output]
+virtual = "xbox360"
+
+[buttons]
+min_hold_ms = 34.0
+
+[dsu]
+enable = true
+host = "127.0.0.1"
+port = 26760
+right_slot = 0
+left_slot = 1
+pro_slot = 0
+sideways_single = "off"
+
+[sideways]
+# Extra quarter turn for a Joy-Con held sideways, on top of the console grip.
+# auto keeps the console orientation; cw / ccw rotate the stick and buttons 90°.
+l_turn = "auto"
+r_turn = "auto"
+# Which motion axis steers in a wheel game, per side. roll is the usual answer.
+l_steer = "roll"
+r_steer = "roll"
+l_steer_invert = false
+r_steer_invert = false
+
+[motion]
+accel_lsb_per_g = 4096.0
+gyro_dps_per_lsb = 0.061036
+gyro_gain = 1.0
+# Hardware-checked: flat y=-1, tip-up z=+1, rail-down x=+1 (L) / -1 (R).
+accel_map = ["-x", "-z", "+y"]
+gyro_map = ["+x", "-z", "+y"]
+bias_window = 240
+bias_threshold_dps = 2.4
+stick_deadzone = 0.06
+
+[reconnect]
+enable = true
+initial_s = 1.0
+max_s = 15.0
+
+[gui]
+close_to_tray = true
+minimize_to_tray = true
+start_minimized = false
+start_with_windows = false
+show_console = false
+
+[recal]
+hold_s = 2.0
+buttons = "either"
+passthrough = false
+
+[hid]
+enable = true
+hidhide = false
+# Extra physical pads only, as "vid:pid". 045e and ViGEm paths are never opened.
+allow = []
+
+[hid.cloak]
+
+
+[pairing]
+# Run the 0x15 handshake so a Joy-Con 2 wakes for this PC instead of a console.
+# Takeover is one slot: the console needs SYNC to get the pad back.
+claim_host = true
+
+[pairing.host]
+
+
+[pairing.console]
+
+
+[players]
+# dual = one combined pad on P1. l_p1 / r_p1 = each Joy-Con sideways on a fixed player.
+layout = "dual"
+dual_motion = "right"
+# Empty is off. Example: ctrl+alt+j
+hotkey = ""
+# Hold SL+SR on one Joy-Con this long to switch between dual and the saved profile.
+mode_hold_s = 1.5
+mode_hold_buttons = "sl+sr"
+profile = ""
+
+[radio]
+# bumble = dedicated dongle at 7.5 ms. winrt = Windows Bluetooth, higher latency. hid = pads only.
+backend = "auto"
+lichii_direct = false
+
+[setup]
+complete = false
+
+[mouse]
+sensitivity = 1.0
+acceleration = 1.0
+target = "cursor"
+combo = "sl+sr"
+suppress_clicks = true
+
+[mouse.enabled]
+
+
+
+[stick_cal]
+
+
+[modes]
+
+
+[remembered]
+

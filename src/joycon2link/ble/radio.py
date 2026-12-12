@@ -1,0 +1,912 @@
+"""User-space BLE host.
+
+Hardware-checked path: TP-Link UB500 (RTL8761BU, 2357:0604) on WinUSB with
+the rtk driver and firmware/rtl8761bu_fw.bin. Both Joy-Con 2s accept 7.5 ms.
+The Archer T2UB (RTL8821CU) moniker is the other board this module can open.
+GATT layout and the dongle picker are unit-tested. ViGEm itself is not
+exercised here.
+
+What this module does, and does not do:
+- It opens one USB device through Bumble with the Realtek driver forced,
+  because Bumble 0.0.236 does not list 2357:013c or 0bda:c820.
+- It asks for a 7.5 ms connection interval, latency 0, and LE Data Length
+  Extension to 251 bytes so a 63-byte report fits in one connection event.
+  Bluetooth 4.2 has no 2M PHY; the link stays on 1M.
+- It never sends command 0x15, so it does not replace the Switch pairing.
+  The controller has to be put into SYNC advertising (empty host address)
+  for each connection, including after a drop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+
+from joycon2link.ble.dongles import (
+    UsbDev,
+    UsbIface,
+    choose_dongle,
+    describe_devices,
+)
+from joycon2link.ble.address import guard_key
+from joycon2link.ble.usb_shim import install_optional_sco_claim
+from joycon2link.config import AppConfig, firmware_dir, reconnect_delay
+from joycon2link.hub import Hub
+from joycon2link.protocol.advertise import manufacturer_from_ad, parse_manufacturer
+from joycon2link.protocol.commands import (
+    assert_no_pairing_write,
+    player_leds,
+    report_rate_descriptor,
+    session_writes,
+)
+from joycon2link.protocol.ids import DESC_REPORT_RATE, CHAR_COMMAND, CHAR_INPUT, Model, vibration_uuid
+from joycon2link.protocol.rumble import (
+    FULL_AMPLITUDE,
+    amplitude_from_byte,
+    encode_rumble_packet,
+    rumble_steps,
+)
+
+# SDL refreshes HD rumble every 12 ms and stops after a beat without a new level.
+RUMBLE_INTERVAL_S = 0.012
+RUMBLE_REFRESH_S = 0.25
+from joycon2link.input.reconnect import SilenceWatch, classify_connect_error
+
+log = logging.getLogger(__name__)
+
+
+def enumerate_usb() -> list[UsbDev]:
+    from bumble.transport.usb import load_libusb
+
+    load_libusb()
+    import usb1
+
+    context = usb1.USBContext()
+    context.open()
+    found: list[UsbDev] = []
+    try:
+        for index, device in enumerate(context.getDeviceIterator(skip_on_error=True)):
+            interfaces: list[UsbIface] = []
+            try:
+                for configuration in device:
+                    for interface in configuration:
+                        for setting in interface:
+                            interfaces.append(
+                                UsbIface(
+                                    number=setting.getNumber(),
+                                    interface_class=setting.getClass(),
+                                    subclass=setting.getSubClass(),
+                                    protocol=setting.getProtocol(),
+                                )
+                            )
+                            break
+            except usb1.USBError:
+                pass
+            manufacturer = ""
+            product = ""
+            try:
+                manufacturer = device.getManufacturer() or ""
+            except Exception:
+                pass
+            try:
+                product = device.getProduct() or ""
+            except Exception:
+                pass
+            found.append(
+                UsbDev(
+                    index=index,
+                    vendor_id=device.getVendorID(),
+                    product_id=device.getProductID(),
+                    manufacturer=manufacturer,
+                    product=product,
+                    interfaces=tuple(interfaces),
+                )
+            )
+            device.close()
+    finally:
+        context.close()
+    return found
+
+
+class _RejectPairing:
+    """Stand-in replaced by a real PairingDelegate inside run_radio.
+
+    Defined here so a test can see that we refuse SMP rather than starting it.
+    """
+
+    async def accept(self) -> bool:
+        return False
+
+
+def prepare_firmware_env() -> str:
+    path = firmware_dir()
+    if path is None:
+        raise RuntimeError(
+            "rtl8821c_fw.bin was not found next to the program or in ./firmware. "
+            "Run: python scripts/download_firmware.py"
+        )
+    # When this variable is set, Bumble looks only in that directory.
+    os.environ["BUMBLE_RTK_FIRMWARE_DIR"] = str(path)
+    return str(path)
+
+
+async def subscribe_command_replies(peer, input_char, on_reply, *, notify_mask: int, per_char_s: float = 0.75) -> int:
+    """Subscribe to the command-response channels only, never the input one.
+
+    A subscribe that never answers must not stall the session: the feature and
+    LED writes come after this and the pad stays in its pre-init report mode
+    until they land.
+    """
+
+    best = []
+    others = []
+    for service in peer.services:
+        for characteristic in service.characteristics:
+            if characteristic is input_char or not characteristic.properties & notify_mask:
+                continue
+            handle = getattr(characteristic, "handle", None)
+            if handle in (0x001A, 0x001E):
+                best.append(characteristic)
+            elif handle is None:
+                others.append(characteristic)
+    subscribed = 0
+    for characteristic in (best or others)[:2]:
+        try:
+            await asyncio.wait_for(peer.subscribe(characteristic, on_reply), timeout=per_char_s)
+            subscribed += 1
+        except Exception:
+            continue
+    return subscribed
+
+
+# Consecutive failed connects before a guard stands down. A controller that is
+# switched off otherwise retries forever, and each attempt stalls scanning.
+MAX_CONNECT_FAILURES = 12
+
+
+def should_retire(failures: int, limit: int = MAX_CONNECT_FAILURES) -> bool:
+    return failures >= max(1, limit)
+
+
+def dual_interval(active: int, single_ms: float, dual_ms: float) -> float:
+    """One dongle cannot hold two 133 Hz links: ease off once a second hand joins."""
+
+    return float(dual_ms) if active >= 1 and dual_ms > 0 else float(single_ms)
+
+
+def guard_conflict(busy: dict[str, str], address: str) -> str | None:
+    """The address form already guarding this controller, if any.
+
+    Bumble hears the same Joy-Con under a public and a random address; both
+    must collapse to one guard or two connect loops fight over one radio.
+    """
+
+    return busy.get(guard_key(address))
+
+
+async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
+    from bumble.core import UUID
+    from bumble.device import ConnectionParametersPreferences, Device, Peer
+    from bumble.hci import (
+        HCI_LE_1M_PHY,
+        HCI_LE_Write_Suggested_Default_Data_Length_Command,
+        Address,
+        OwnAddressType,
+    )
+    from bumble.gatt import Characteristic
+
+    INDICATE = Characteristic.Properties.INDICATE
+    NOTIFY = Characteristic.Properties.NOTIFY
+    from bumble.pairing import PairingConfig, PairingDelegate
+    from bumble.transport import open_transport
+
+    class Reject(PairingDelegate):
+        async def accept(self) -> bool:
+            hub.note("controller asked for SMP pairing; refused (it would drop the link)")
+            return False
+
+    fw = prepare_firmware_env()
+    install_optional_sco_claim()
+    devices = enumerate_usb()
+    hub.note("USB devices:\n" + describe_devices(devices))
+    choice = choose_dongle(
+        devices,
+        "auto" if cfg.backend == "auto" else cfg.dongle_select,
+        force_rtk=cfg.force_rtk,
+        allow_denied=cfg.allow_denied,
+    )
+    for note in choice.notes:
+        hub.note(note)
+    hub.set_dongle(f"{choice.device.id_text}  {choice.moniker}")
+    hub.note(f"opening {choice.moniker} (firmware {fw})")
+
+    def preferences(interval_ms: float) -> object:
+        chosen = ConnectionParametersPreferences()
+        chosen.connection_interval_min = interval_ms
+        chosen.connection_interval_max = interval_ms
+        chosen.max_latency = cfg.latency
+        chosen.supervision_timeout = cfg.supervision_timeout_ms
+        return chosen
+
+    prefs = preferences(cfg.interval_ms)
+
+    # On Windows WinUSB the dongle often drops the first HCI Reset reply after
+    # a previous session closed (it alternates run to run). Reopen and retry.
+    transport = None
+    device = None
+    for attempt in range(1, 5):
+        transport = await open_transport(choice.moniker)
+        device = Device.with_hci(
+            "JoyCon2Link",
+            Address("F0:F1:F2:F3:F4:F5"),
+            transport.source,
+            transport.sink,
+        )
+        try:
+            await asyncio.wait_for(device.power_on(), 6.0)
+            break
+        except Exception as exc:
+            hub.note(f"radio start attempt {attempt} failed ({type(exc).__name__}); reopening")
+            try:
+                await transport.close()
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+    else:
+        raise RuntimeError("the Bluetooth dongle did not answer after 4 tries; replug it")
+    hub.note("radio powered on")
+    async with transport:
+        device.pairing_config_factory = lambda _connection: PairingConfig(
+            sc=False,
+            mitm=False,
+            bonding=False,
+            delegate=Reject(),
+        )
+        try:
+            await device.send_sync_command(
+                HCI_LE_Write_Suggested_Default_Data_Length_Command(
+                    suggested_max_tx_octets=cfg.dle_tx_octets,
+                    suggested_max_tx_time=cfg.dle_tx_time_us,
+                )
+            )
+            hub.note(
+                f"default data length {cfg.dle_tx_octets} bytes / {cfg.dle_tx_time_us} µs"
+            )
+        except Exception as exc:
+            hub.note(f"default data length was rejected ({exc}). Will retry per link.")
+
+        busy: dict[str, str] = {}  # guard key -> address form that owns the guard
+        guards: dict[str, asyncio.Task] = {}  # guard key -> the running connect loop
+        adopted: dict[str, float] = {}  # guard key -> when the form last changed
+
+        def quiet_loop_errors(loop, context) -> None:
+            """A dead HCI handle surfaces here as an unhandled ConnectionError.
+            It is expected noise while a controller is asleep, not a fault."""
+
+            exc = context.get("exception")
+            text = str(exc or context.get("message") or "")
+            if isinstance(exc, ConnectionError) or "UNKNOWN_CONNECTION_IDENTIFIER" in text.upper():
+                log.debug("ignoring radio teardown noise: %s", text)
+                return
+            loop.default_exception_handler(context)
+
+        asyncio.get_running_loop().set_exception_handler(quiet_loop_errors)
+        fails: dict[str, int] = {}
+        # Address -> the host it was advertising, so a takeover can be logged and undone.
+        console_host: dict[str, str] = {}
+        claim_tasks: list[asyncio.Task] = []  # kept alive; none of them blocks a session
+        scan_lock = asyncio.Lock()
+        feedback_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        hub.on_feedback_wake = lambda: loop.call_soon_threadsafe(feedback_event.set)
+
+        async def ensure_scan() -> None:
+            if not device.scanning:
+                await device.start_scanning(
+                    active=True,
+                    own_address_type=OwnAddressType.PUBLIC,
+                    scanning_phys=(HCI_LE_1M_PHY,),
+                    filter_duplicates=False,
+                )
+
+        await ensure_scan()
+        hub.note("scanning. Hold SYNC on a Joy-Con until the LED searches.")
+
+        def on_advertisement(advertisement) -> None:
+            if stop.is_set() or not advertisement.is_connectable:
+                return
+            payload = manufacturer_from_ad(bytes(advertisement.data_bytes))
+            if not payload:
+                return
+            info = parse_manufacturer(payload)
+            if info is None:
+                return
+            address = str(advertisement.address)
+            if info.host_address and info.host_address != b"\x00" * 6:
+                console_host[address] = ":".join(
+                    f"{byte:02X}" for byte in reversed(info.host_address)
+                )
+            if cfg.known_addresses and address.lower() not in cfg.known_addresses:
+                return
+            if cfg.require_sync and not info.sync_advertisement:
+                # A Joy-Con this program has already had a session with may
+                # advertise without SYNC. Brand-new ones still have to.
+                if not any(key in cfg.remembered for key in lookup_keys(address)):
+                    return
+            key = guard_key(address)
+            owner = guard_conflict(busy, address)
+            if owner is not None and owner.casefold() != address.casefold():
+                if live_session(address) is not None:
+                    return
+                # The pad is advertising under a different address form than the
+                # guard is trying, so the guard is dialling an address that will
+                # not answer. Adopt the form that is actually being heard.
+                now = loop.time()
+                if now - adopted.get(key, 0.0) < 3.0:
+                    return
+                adopted[key] = now
+                stale = guards.pop(key, None)
+                if stale is not None:
+                    stale.cancel()
+                log.info(
+                    "connect %s: advertising; taking over from %s", address, owner
+                )
+                busy[key] = address
+            elif owner is not None:
+                return
+            else:
+                busy[key] = address
+            guards[key] = asyncio.create_task(
+                _connect_guard(advertisement.address, address, info.model),
+                name=f"joycon-{address}",
+            )
+
+        def _release_busy(address: str) -> None:
+            key = guard_key(address)
+            busy.pop(key, None)
+            guards.pop(key, None)
+
+        def live_session(address: str):
+            """The connected controller this guard would be duplicating, if any."""
+
+            key = guard_key(address)
+            for live in hub.controllers.values():
+                if live.connected and guard_key(live.address) == key:
+                    return live
+            return None
+
+        async def _connect_guard(peer, address: str, model: Model) -> None:
+            # Stay on this address while reconnect is on. Joy-Con 2 will only
+            # accept the direct connect when it is advertising connectably.
+            # This program still never sends pairing command 0x15, so a
+            # controller that only wakes for a bonded Switch host still needs
+            # SYNC. That limit is the controller firmware, not the backoff.
+
+            attempt = 0
+            handed_to_scan = False
+            while not stop.is_set():
+                ran = False
+                phase = "connecting" if attempt == 0 else f"reconnecting ({attempt})"
+                hub.set_link_state(address, phase)
+                hub.note(f"reconnect {model.label} {address}: {phase}, direct connect")
+                log.info("reconnect %s %s: direct connect attempt %s", model.label, address, attempt)
+                live = live_session(address)
+                if live is not None and live.address != address:
+                    log.info(
+                        "reconnect %s %s: already online as %s; this guard stops",
+                        model.label, address, live.address,
+                    )
+                    hub.note(f"{model.label} {address}: already connected as {live.address}")
+                    _release_busy(address)
+                    return
+                if live is not None and attempt:
+                    log.info(
+                        "reconnect %s %s: session already open; skipping the reconnect",
+                        model.label, address,
+                    )
+                    await asyncio.sleep(1.0)
+                    continue
+                try:
+                    if scan_lock.locked():
+                        log.info("reconnect %s %s: waiting for the radio", model.label, address)
+                    async with scan_lock:
+                        if device.scanning:
+                            await device.stop_scanning()
+                        try:
+                            # A 20s blocked connect is what missed SYNC presses.
+                            # The first try can wait; later tries stay short so
+                            # scanning resumes and a wake advertisement is seen.
+                            timeout = 8.0 if attempt else 12.0
+                            active = sum(
+                                1
+                                for live in hub.controllers.values()
+                                if live.connected and live.address != address
+                            )
+                            interval = dual_interval(active, cfg.interval_ms, cfg.dual_interval_ms)
+                            if interval != cfg.interval_ms:
+                                log.info(
+                                    "reconnect %s %s: %g ms, another controller is already linked",
+                                    model.label, address, interval,
+                                )
+                            connection = await device.connect_le(
+                                peer,
+                                connection_parameters_preferences={HCI_LE_1M_PHY: preferences(interval)},
+                                own_address_type=OwnAddressType.PUBLIC,
+                                timeout=timeout,
+                            )
+                        finally:
+                            try:
+                                await ensure_scan()
+                            except Exception as exc:
+                                hub.note(f"scan restart failed: {exc}")
+                            # Let Bumble finish tearing the failed attempt down
+                            # before the next one claims the radio.
+                            await asyncio.sleep(0)
+                    ran = True
+                    attempt = 0
+                    hub.remember_device(address, model)
+                    hub.set_link_state(address, "online")
+                    hub.note(f"reconnect {model.label} {address}: link open")
+                    log.info("reconnect %s %s: link open", model.label, address)
+                    try:
+                        await _supervise_session(connection, address, model)
+                    except (Exception, asyncio.CancelledError):
+                        try:
+                            await asyncio.wait_for(device.disconnect(connection), 2.0)
+                        except Exception as exc:
+                            log.debug("%s: disconnect after setup failure: %s", address, exc)
+                        raise
+                    if stop.is_set():
+                        break
+                    hub.set_link_state(address, "reconnecting (0)")
+                    hub.note(f"reconnect {model.label} {address}: dropped, direct connect again")
+                    log.info("reconnect %s %s: session ended, retrying", model.label, address)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    attempt += 1
+                    if should_retire(attempt):
+                        hub.note(
+                            f"reconnect {model.label} {address}: {attempt} failed connects; "
+                            "standing down until it advertises again"
+                        )
+                        log.info(
+                            "reconnect %s %s: retiring the guard after %d failures",
+                            model.label, address, attempt,
+                        )
+                        _release_busy(address)
+                        return
+                    kind = classify_connect_error(str(exc))
+                    hub.set_link_state(address, f"reconnecting ({attempt})")
+                    hub.note(f"reconnect {model.label} {address}: {kind} ({exc})")
+                    log.info("reconnect %s %s: %s: %r", model.label, address, kind, exc)
+                    if kind == "stale_identifier" and cfg.reconnect and not stop.is_set():
+                        hub.note(
+                            f"reconnect {model.label} {address}: waiting for SYNC or a connectable advert"
+                        )
+                        log.info("reconnect %s %s: handing off to the scanner", model.label, address)
+                        _release_busy(address)
+                        handed_to_scan = True
+                        break
+                if not cfg.reconnect or stop.is_set():
+                    break
+                delay = reconnect_delay(attempt, cfg.reconnect_initial_s, cfg.reconnect_max_s)
+                hub.note(f"reconnect {model.label} {address}: next try in {delay:.0f}s")
+                await asyncio.sleep(delay)
+                del ran
+            if not handed_to_scan:
+                _release_busy(address)
+                hub.set_link_state(address, "down")
+                hub.note(f"reconnect {model.label} {address}: stopped")
+
+        async def _claim_after_setup(
+            peer, input_char, command_char, address: str, model: Model, replies: list[bytes], on_reply
+        ) -> None:
+            """Let the session finish reporting first, then take the bond in the background."""
+
+            try:
+                await asyncio.sleep(2.0)
+                try:
+                    await asyncio.wait_for(
+                        subscribe_command_replies(
+                            peer, input_char, on_reply, notify_mask=NOTIFY | INDICATE
+                        ),
+                        timeout=1.5,
+                    )
+                except Exception as exc:
+                    log.info(f"pairing {address}: reply channels unavailable ({exc})")
+                await asyncio.wait_for(
+                    _claim_pairing(command_char, address, model, replies), timeout=8.0
+                )
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                hub.note(f"pairing {address}: timed out; bond left alone")
+                log.info(f"pairing {address}: timed out; bond left alone")
+            except Exception as exc:
+                hub.note(f"pairing {address}: skipped ({exc}); bond left alone")
+                log.info(f"pairing {address}: skipped ({exc}); bond left alone")
+
+        async def _claim_pairing(command_char, address: str, model: Model, replies: list[bytes]) -> None:
+            """Write this adapter into the controller's bond slot, like a console would."""
+
+            from joycon2link.protocol import pairing
+
+            host = bytes(getattr(device, "public_address", b"") or b"")
+            if len(host) != 6:
+                hub.note(f"pairing {address}: this adapter has no public address; skipping")
+                log.info(f"pairing {address}: this adapter has no public address; skipping")
+                return
+            loop_now = asyncio.get_running_loop()
+
+            async def wait_for(subcommand: int, timeout: float = 1.5) -> bytes | None:
+                deadline = loop_now.time() + timeout
+                while loop_now.time() < deadline:
+                    for frame in list(replies):
+                        if len(frame) >= 4 and frame[0] == pairing.CMD_BLUETOOTH_PAIRING and frame[3] == subcommand:
+                            return frame
+                    await asyncio.sleep(0.01)
+                return None
+
+            ours = pairing.display_address(host)
+            if console_host.get(address) == ours and cfg.paired_hosts.get(address) == ours:
+                hub.note(f"pairing {address}: already bonded to {ours}, nothing to write")
+                log.info(f"pairing {address}: already bonded to {ours}, nothing to write")
+                return
+            hub.note(f"pairing {address}: claiming the bond as {ours}")
+            log.info(f"pairing {address}: claiming the bond as {ours}")
+            try:
+                await command_char.write_value(pairing.exchange_addresses(host), with_response=False)
+                step1 = await wait_for(pairing.SUBCMD_EXCHANGE_ADDRESSES)
+                if step1 is None:
+                    hub.note(
+                        f"pairing {address}: no reply to step 1 ({step1}) — bond left alone. "
+                        "The controller only answers this while it is in SYNC advertising."
+                    )
+                    return
+                pad_address = pairing.parse_controller_address(step1)
+                if pad_address is not None:
+                    hub.note(f"pairing {address}: step 1 ok, controller says {pairing.display_address(pad_address)}")
+                    log.info(f"pairing {address}: step 1 ok, controller says {pairing.display_address(pad_address)}")
+
+                await command_char.write_value(pairing.exchange_keys(), with_response=False)
+                step2 = await wait_for(pairing.SUBCMD_EXCHANGE_KEYS)
+                controller_key = pairing.parse_controller_key(step2) if step2 is not None else None
+                if controller_key is None:
+                    hub.note(
+                        f"pairing {address}: no usable key in step 2 reply "
+                        f"({step2.hex() if step2 else 'none'}); not finalising so the bond stays as it was"
+                    )
+                    return
+                ltk = pairing.derive_ltk(controller_key)
+                await command_char.write_value(pairing.confirm_ltk(ltk), with_response=False)
+                await asyncio.sleep(0.1)
+                await command_char.write_value(pairing.finalise(), with_response=False)
+                await asyncio.sleep(0.2)
+                hub.remember_pairing(
+                    address,
+                    host=pairing.display_address(host),
+                    console=console_host.get(address) or None,
+                )
+                hub.note(f"pairing {address}: done ({model.label})")
+                log.info(f"pairing {address}: done ({model.label})")
+            except Exception as exc:
+                hub.note(f"pairing {address}: failed, bond left alone: {exc}")
+                log.info(f"pairing {address}: failed, bond left alone: {exc}")
+                log.info("pairing %s failed: %s", address, exc)
+
+        async def _supervise_session(connection, address: str, model: Model) -> None:
+            loop = asyncio.get_running_loop()
+            first_report = loop.create_future()
+            disconnected = loop.create_future()
+
+            def on_drop(reason) -> None:
+                if not disconnected.done():
+                    disconnected.set_result(reason)
+
+            connection.on(connection.EVENT_DISCONNECTION, on_drop)
+            session = asyncio.create_task(_session(connection, address, model, first_report, disconnected))
+            try:
+                done, _ = await asyncio.wait(
+                    {session, first_report, disconnected},
+                    timeout=24.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if session in done:
+                    await session
+                elif disconnected in done:
+                    raise RuntimeError(f"link lost before first input report ({disconnected.result()})")
+                elif first_report in done:
+                    await session
+                else:
+                    raise TimeoutError("link opened but no input report arrived within 24 seconds")
+            finally:
+                connection.remove_listener(connection.EVENT_DISCONNECTION, on_drop)
+                session.cancel()
+                await asyncio.gather(session, return_exceptions=True)
+
+        async def _session(connection, address: str, model: Model, first_report, disconnected) -> None:
+            interval_ms = None
+            latency = None
+            supervision = None
+            try:
+                await asyncio.wait_for(_tune(connection), 4.0)
+                params = connection.parameters
+                interval_ms = getattr(params, "connection_interval", None)
+                latency = getattr(params, "peripheral_latency", None)
+                supervision = getattr(params, "supervision_timeout", None)
+            except Exception as exc:
+                hub.note(f"{address} link tune failed, continuing: {exc!r}")
+            dle = cfg.dle_tx_octets
+            try:
+                await asyncio.wait_for(
+                    connection.set_data_length(cfg.dle_tx_octets, cfg.dle_tx_time_us), 3.0
+                )
+            except Exception as exc:
+                dle = None
+                hub.note(f"{address} per-link DLE rejected: {exc!r}")
+            peer = Peer(connection)
+            attached = False
+            reason = "closed"
+            feedback_task: asyncio.Task | None = None
+            watch = SilenceWatch(
+                limit_s=cfg.stale_after_s, last=asyncio.get_running_loop().time()
+            )
+            try:
+                try:
+                    mtu = await asyncio.wait_for(peer.request_mtu(cfg.mtu), 4.0)
+                except Exception as exc:
+                    mtu = None
+                    hub.note(f"MTU request failed ({exc}); reports may truncate")
+                hub.attach(
+                    address,
+                    model,
+                    interval_ms=interval_ms,
+                    latency=latency,
+                    supervision_ms=supervision,
+                    dle_tx_octets=dle,
+                    mtu=mtu,
+                )
+                attached = True
+                await asyncio.wait_for(peer.discover_all(), 6.0)
+                target_input = UUID(CHAR_INPUT)
+                target_command = UUID(CHAR_COMMAND)
+                target_vib = UUID(vibration_uuid(model))
+                target_rate = UUID(DESC_REPORT_RATE)
+                input_char = command_char = vib_char = None
+                for service in peer.services:
+                    for characteristic in service.characteristics:
+                        if characteristic.uuid == target_input:
+                            input_char = characteristic
+                        elif characteristic.uuid == target_command:
+                            command_char = characteristic
+                        elif characteristic.uuid == target_vib:
+                            vib_char = characteristic
+                if input_char is None or command_char is None:
+                    raise RuntimeError(
+                        "Joy-Con GATT service was not found. The link came up but "
+                        "this does not look like a Switch 2 controller."
+                    )
+
+                def on_input(value: bytes) -> None:
+                    watch.feed(asyncio.get_running_loop().time())
+                    try:
+                        hub.on_report(address, bytes(value))
+                        if not first_report.done():
+                            first_report.set_result(None)
+                    except Exception as exc:
+                        hub.note(f"report parse failed: {exc}")
+
+                await asyncio.wait_for(peer.subscribe(input_char, on_input), 6.0)
+                if cfg.claim_pairing:
+                    replies: list[bytes] = []
+
+                    def on_reply(value: bytes) -> None:
+                        # Input reports already have their own handler. Only the
+                        # short command replies matter here, and never at INFO.
+                        frame = bytes(value)
+                        if len(frame) >= 4 and frame[0] == 0x15:
+                            replies.append(frame)
+                            log.debug("%s pairing reply %s", address, frame.hex())
+
+                    # Never awaited here: a subscribe the controller never answers
+                    # must not hold up the LED and feature writes, which is what
+                    # leaves a pad connected and silent.
+                    claim_tasks[:] = [task for task in claim_tasks if not task.done()]
+                    claim_tasks.append(
+                        asyncio.create_task(
+                            _claim_after_setup(
+                                peer, input_char, command_char, address, model, replies, on_reply
+                            ),
+                            name=f"pair-{address}",
+                        )
+                    )
+                rate = input_char.get_descriptor(target_rate)
+                if rate is not None:
+                    try:
+                        await asyncio.wait_for(
+                            rate.write_value(report_rate_descriptor(), with_response=True), 3.0
+                        )
+                    except Exception as exc:
+                        hub.note(f"report-rate descriptor write failed (non-fatal): {exc}")
+                writes = session_writes(
+                    led_mask=hub.led_mask_for(address),
+                    rumble_sample=0x03 if cfg.connect_rumble else None,
+                )
+                for index, payload in enumerate(writes):
+                    assert_no_pairing_write(payload)
+                    await asyncio.wait_for(
+                        command_char.write_value(payload, with_response=False), 3.0
+                    )
+                    if index == 0:
+                        await asyncio.sleep(cfg.feature_gap_s)
+                if vib_char is not None and cfg.connect_rumble:
+                    try:
+                        await asyncio.wait_for(
+                            vib_char.write_value(
+                                encode_rumble_packet(0, FULL_AMPLITUDE // 3), with_response=False
+                            ),
+                            3.0,
+                        )
+                    except Exception as exc:
+                        hub.note(f"vibration characteristic write failed: {exc}")
+                hub.note(f"{model.label} reporting")
+
+                async def pump_feedback() -> None:
+                    while True:
+                        await feedback_event.wait()
+                        feedback_event.clear()
+                        while True:
+                            batch = hub.drain_feedback(address)
+                            if not batch:
+                                break
+                            for kind, payload in batch:
+                                try:
+                                    if kind == "rumble" and vib_char is not None:
+                                        await _play_rumble(vib_char, payload)
+                                    elif kind == "led" and command_char is not None:
+                                        led = player_leds(int(payload))  # type: ignore[arg-type]
+                                        assert_no_pairing_write(led)
+                                        await command_char.write_value(led, with_response=False)
+                                except Exception as exc:
+                                    hub.note(f"feedback failed: {exc}")
+
+                feedback_task = asyncio.create_task(pump_feedback())
+                silent = asyncio.get_running_loop().create_future()
+
+                async def watch_silence() -> None:
+                    while not silent.done():
+                        await asyncio.sleep(1.0)
+                        if watch.expired(asyncio.get_running_loop().time()):
+                            silent.set_result(watch.idle(asyncio.get_running_loop().time()))
+                            return
+
+                silence_task = asyncio.create_task(watch_silence())
+                stop_wait = asyncio.create_task(stop.wait())
+                done, _pending = await asyncio.wait(
+                    {disconnected, stop_wait, silent},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                stop_wait.cancel()
+                silence_task.cancel()
+                if disconnected in done:
+                    reason = f"link lost ({disconnected.result()})"
+                elif silent in done:
+                    reason = f"silent for {silent.result():.0f} s"
+                    log.info("%s %s: %s, dropping the link", model.label, address, reason)
+                    hub.note(f"{model.label} {address}: {reason}, reconnecting")
+                    try:
+                        await asyncio.wait_for(device.disconnect(connection), 2.0)
+                    except Exception:
+                        pass
+                if stop.is_set():
+                    try:
+                        await asyncio.wait_for(device.disconnect(connection), 2.0)
+                    except Exception:
+                        pass
+            finally:
+                if feedback_task is not None:
+                    feedback_task.cancel()
+                if attached:
+                    hub.detach(address, reason)
+
+        async def _play_rumble(vib_char, kind) -> None:
+            counter = 0
+            start = asyncio.get_running_loop().time()
+            if isinstance(kind, (int, float)):
+                # A level must be refreshed: one packet is a sub-10 ms pulse and
+                # the actuator falls silent straight after it. SDL re-sends every
+                # 12 ms for as long as the amplitude is non-zero.
+                amplitude = amplitude_from_byte(int(kind))
+                until = start + RUMBLE_REFRESH_S
+                while amplitude and asyncio.get_running_loop().time() < until:
+                    counter = (counter + 1) & 0x0F
+                    await vib_char.write_value(
+                        encode_rumble_packet(counter, amplitude), with_response=False
+                    )
+                    await asyncio.sleep(RUMBLE_INTERVAL_S)
+                return
+            steps = rumble_steps(str(kind))
+            for at, amplitude in steps:
+                delay = at - (asyncio.get_running_loop().time() - start)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                counter = (counter + 1) & 0x0F
+                await vib_char.write_value(
+                    encode_rumble_packet(counter, amplitude),
+                    with_response=False,
+                )
+
+        async def _tune(connection) -> None:
+            targets = [cfg.interval_ms, *cfg.interval_fallbacks_ms]
+            last_error: Exception | None = None
+            for ms in targets:
+                if ms < 7.5:
+                    hub.note(
+                        f"not requesting {ms} ms; 7.5 ms is the Bluetooth minimum "
+                        "on this 4.2 dongle"
+                    )
+                    continue
+                try:
+                    await connection.update_parameters(
+                        ms,
+                        ms,
+                        cfg.latency,
+                        float(cfg.supervision_timeout_ms),
+                    )
+                    got = connection.parameters.connection_interval
+                    hub.note(f"negotiated connection interval {got} ms (asked {ms})")
+                    return
+                except Exception as exc:
+                    last_error = exc
+                    hub.note(f"interval {ms} ms was rejected: {exc}")
+            if last_error is not None:
+                raise last_error
+
+        device.on(device.EVENT_ADVERTISEMENT, on_advertisement)
+        from bumble.hci import Address
+
+        from joycon2link.ble.address import guard_key, lookup_keys, remembered_peers
+
+        peers, skipped = remembered_peers(dict(cfg.remembered))
+        for note in skipped:
+            hub.note(f"skipping remembered entry ({note})")
+        known = {key for item in cfg.known_addresses for key in lookup_keys(item)}
+        for mac, kind, model_name in peers:
+            if known and not known.intersection(lookup_keys(mac)):
+                continue
+            if guard_key(mac) in busy:
+                continue
+            try:
+                remembered_model = Model(model_name)
+                address_type = (
+                    Address.PUBLIC_DEVICE_ADDRESS
+                    if kind == "public"
+                    else Address.RANDOM_DEVICE_ADDRESS
+                )
+                peer = Address(mac, address_type)
+            except Exception as exc:
+                hub.note(f"skipping remembered {mac}: {exc}")
+                continue
+            label = str(peer)
+            busy[guard_key(label)] = label
+            hub.note(f"reconnecting remembered {remembered_model.label} {label}")
+            hub.set_link_state(label, "reconnecting (0)")
+            guards[guard_key(label)] = asyncio.create_task(
+                _connect_guard(peer, label, remembered_model),
+                name=f"joycon-remembered-{mac}",
+            )
+        await stop.wait()
+        try:
+            await device.stop_scanning()
+        except Exception:
+            pass
+
+
+def format_usb_listing() -> str:
+    try:
+        devices = enumerate_usb()
+    except Exception as exc:
+        return f"Could not enumerate USB devices: {exc}"
+    return describe_devices(devices)

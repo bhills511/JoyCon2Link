@@ -1,0 +1,58 @@
+JoyCon2Link
+Copyright (c) 2026 JoyCon2Link contributors
+
+The Python program is under the MIT license in the file LICENSE.
+That license is the current choice for a later public release and should be
+confirmed before anything is published. This tree has not been published.
+
+JoyCon2Link is not affiliated with, endorsed by, or supported by Nintendo.
+Product names are used only to identify hardware.
+
+The files
+
+    firmware/rtl8761bu_fw.bin
+    firmware/rtl8761bu_config.bin
+    firmware/rtl8821c_fw.bin
+    firmware/rtl8821c_config.bin
+
+are Realtek Semiconductor Corporation Bluetooth firmware, taken from the
+linux-firmware rtl_bt collection. They are not MIT-licensed. Redistribution
+in binary form, without modification, is permitted by
+firmware/LICENCE.rtlwifi_firmware.txt when the following notice is kept with
+the distribution. The name of Realtek may not be used to endorse or promote
+this program. Reverse engineering, decompilation, and disassembly of the
+firmware are not permitted.
+
+------------------------------------------------------------------------
+Copyright (c) 2010, Realtek Semiconductor Corporation
+All rights reserved.
+
+Redistribution and use in binary form, without modification, are permitted
+provided that the following conditions are met:
+
+* Redistributions must reproduce the above copyright notice and the
+  following disclaimer in the documentation and/or other materials
+  provided with the distribution.
+
+* Neither the name of Realtek Semiconductor Corporation nor the names of
+  its suppliers may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+* No reverse engineering, decompilation, or disassembly of this software
+  is permitted.
+
+DISCLAIMER. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING,
+BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF
+USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The patent grant in firmware/LICENCE.rtlwifi_firmware.txt is part of the
+same Realtek terms and is incorporated by that file.
+------------------------------------------------------------------------

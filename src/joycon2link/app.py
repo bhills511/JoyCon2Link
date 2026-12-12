@@ -1,0 +1,282 @@
+"""Process entry: DSU server, virtual pad, and the BLE radio."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+import threading
+
+from joycon2link.config import AppConfig, bundle_root, load_config
+from joycon2link.dsu.server import DsuServer
+from joycon2link.hub import Hub
+from joycon2link.output.lichii_direct import LichiiDirect
+from joycon2link.output.vigem import VirtualPads
+from joycon2link.ui.status import format_status
+
+log = logging.getLogger(__name__)
+
+
+def configure_logging(cfg: AppConfig) -> None:
+    from joycon2link.ui.console_window import configure_process_logging, set_console_visible
+
+    path = bundle_root() / cfg.log_path
+    configure_process_logging(path)
+    if cfg.show_console:
+        set_console_visible(True)
+
+
+async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
+    pads = VirtualPads(cfg.virtual, on_vibration=hub.apply_pad_rumble)
+    server: DsuServer | None = None
+    if cfg.dsu_enable:
+        server = DsuServer(cfg.dsu_host, cfg.dsu_port, server_id=0x4A43324C, on_rumble=hub.apply_rumble)
+        port = await server.start()
+        hub.dsu_endpoint = f"{cfg.dsu_host}:{port}"
+        hub.set_dsu(f"{hub.dsu_endpoint}  no live players")
+    else:
+        hub.set_dsu("disabled")
+
+    # Wake on new input instead of polling. A 1 ms asyncio.sleep loop on the
+    # Windows Proactor loop starves Bumble's USB thread callbacks.
+    wake = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    hub.on_output = lambda: loop.call_soon_threadsafe(wake.set)
+
+    pushed = {"slots": 0}
+
+    async def pump() -> None:
+        last = -1
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(wake.wait(), 0.25)
+            except asyncio.TimeoutError:
+                pass
+            wake.clear()
+            try:
+                generation, state, samples = hub.take_output()
+                if generation != last:
+                    last = generation
+                    try:
+                        if hub.take_pad_reset():
+                            pads.reset()
+                        combined, devices = hub.gamepad_targets()
+                        pads.sync(combined, devices, reasons=hub.pad_reasons())
+                        del state
+                    except Exception as exc:
+                        hub.note(f"virtual pad update failed: {exc}")
+                    if server is not None:
+                        server.publish(samples)
+                        if samples and not pushed["slots"]:
+                            log.info("dsu: publishing %d motion slot(s)", len(samples))
+                        if not samples and pushed["slots"]:
+                            log.info("dsu: no motion slots to publish")
+                        pushed["slots"] = len(samples)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # A pump that dies silently leaves the pads working but the DSU
+                # server mute, which looks like "motion stopped".
+                log.exception("output pump failed: %s", exc)
+                await asyncio.sleep(0.05)
+
+    pump_task = asyncio.create_task(pump())
+
+    def report_pump(task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            log.error("output pump stopped: %s", task.exception())
+
+    pump_task.add_done_callback(report_pump)
+    from joycon2link.input.hid_watch import HidWatcher
+
+    watcher = HidWatcher(cfg, hub)
+    watcher.start()
+
+    async def radio() -> None:
+        if cfg.backend in {"auto", "bumble"}:
+            from joycon2link.ble.radio import run_radio
+
+            if cfg.backend == "bumble":
+                await run_radio(cfg, hub, stop)
+                return
+            from joycon2link.ble.dongles import DongleSelectionError, choose_dongle
+            from joycon2link.ble.radio import enumerate_usb
+
+            try:
+                devices = await asyncio.to_thread(enumerate_usb)
+                choose_dongle(devices)
+            except DongleSelectionError:
+                hub.note("Auto: no supported dedicated adapter found. Trying Windows Bluetooth.")
+            except (ImportError, OSError):
+                log.exception("Auto: could not enumerate dedicated adapters")
+            else:
+                try:
+                    await run_radio(cfg, hub, stop)
+                    return
+                except Exception:
+                    if stop.is_set():
+                        return
+                    log.exception("Auto: dedicated adapter unavailable")
+                    hub.note("Auto: dedicated adapter did not start. Trying Windows Bluetooth.")
+        if cfg.backend in {"auto", "winrt"}:
+            from joycon2link.ble.winrt_radio import run_winrt_radio
+
+            try:
+                await run_winrt_radio(cfg, hub, stop)
+                return
+            except Exception:
+                log.exception("Windows Bluetooth unavailable")
+                hub.set_dongle("Windows Bluetooth unavailable")
+                hub.set_banner("Open Setup to select a different Bluetooth connection.")
+                await stop.wait()
+        else:
+            hub.set_dongle("Windows HID only. No Zadig and no Joy-Con 2 radio.")
+            hub.note("Pair DualShock, Pro, and other pads in Windows Settings.")
+            await stop.wait()
+
+    try:
+        await radio()
+    finally:
+        watcher.stop()
+        stop.set()
+        pump_task.cancel()
+        pads.close()
+        if server is not None:
+            server.close()
+
+
+async def console_main(cfg: AppConfig, hub: Hub) -> None:
+    stop = asyncio.Event()
+
+    async def printer() -> None:
+        while not stop.is_set():
+            text = format_status(hub.snapshot())
+            sys.stdout.write("\x1b[H\x1b[2J" + text + "\n")
+            sys.stdout.flush()
+            await asyncio.sleep(0.25)
+
+    printer_task = asyncio.create_task(printer())
+    try:
+        await _serve(cfg, hub, stop)
+    except asyncio.CancelledError:
+        raise
+    except KeyboardInterrupt:
+        stop.set()
+    finally:
+        stop.set()
+        printer_task.cancel()
+
+
+def run(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    config_path = None
+    if "--config" in argv:
+        index = argv.index("--config")
+        config_path = argv[index + 1]
+        del argv[index : index + 2]
+    from pathlib import Path
+
+    cfg = load_config(Path(config_path) if config_path else None)
+
+    # Arm the fault log before anything heavy is imported. A native crash in the
+    # BLE/USB layer otherwise kills the process with the text log stopping
+    # mid-line and nothing written to say where it died.
+    from joycon2link.diag import crashlog
+
+    configured = getattr(cfg, "fault_log", True)
+    if configured:
+        crashlog.install(bundle_root() / cfg.log_path)
+
+    configure_logging(cfg)
+    if crashlog.is_armed():
+        log.info("fault log armed; a native crash will dump stacks beside the log")
+
+    if "--help" in argv or "-h" in argv:
+        print(
+            "JoyCon2Link\n"
+            "  python -m joycon2link              window and system tray\n"
+            "  python -m joycon2link --minimized  start in the tray\n"
+            "  python -m joycon2link --console    text UI, no window\n"
+            "  python -m joycon2link --list-usb   WinUSB devices this process can see\n"
+            "  python -m joycon2link --config joycon2link.toml\n"
+        )
+        return 0
+
+    if "--list-usb" in argv:
+        from joycon2link.ble.radio import format_usb_listing
+
+        print(format_usb_listing())
+        return 0
+
+    hub = Hub(cfg)
+
+    def start_direct_output() -> None:
+        if "--lichii-direct" in argv or cfg.lichii_direct:
+            try:
+                hub.direct = LichiiDirect()
+                log.info("Lichii Direct output enabled on 127.0.0.1:26771")
+            except OSError:
+                log.exception("Could not start Lichii Direct output")
+    if sys.platform == "win32":
+        from joycon2link.output.win_mouse import SendInputMouse
+
+        hub.mouse_sink = SendInputMouse()
+    # The window is the default. --console is the text UI, for a build machine
+    # with no display and for anyone who prefers it.
+    if "--console" in argv:
+        start_direct_output()
+        try:
+            asyncio.run(console_main(cfg, hub))
+        except KeyboardInterrupt:
+            return 0
+        return 0
+
+    stop = threading.Event()
+
+    def thread_main() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        aio_stop = asyncio.Event()
+
+        async def watch() -> None:
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
+            aio_stop.set()
+
+        async def both() -> None:
+            watcher = asyncio.create_task(watch())
+            try:
+                await _serve(cfg, hub, aio_stop)
+            finally:
+                watcher.cancel()
+
+        try:
+            loop.run_until_complete(both())
+        except Exception:
+            log.exception("radio stopped")
+            hub.note("radio stopped; see joycon2link.log")
+        finally:
+            loop.close()
+
+    worker = threading.Thread(target=thread_main, name="joycon2link", daemon=True)
+
+    def start_worker() -> None:
+        start_direct_output()
+        worker.start()
+    try:
+        from joycon2link.ui.gui import run_gui
+
+        run_gui(
+            hub,
+            stop,
+            start_worker=start_worker,
+            start_minimized="--minimized" in argv,
+            skip_setup="--skip-setup" in argv or "--console" in argv,
+        )
+    except Exception as exc:
+        log.exception("window failed")
+        print(f"Window failed ({exc}). Run again with --console.", file=sys.stderr)
+        stop.set()
+        return 1
+    stop.set()
+    return 0
