@@ -102,8 +102,9 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             from joycon2link.ble.radio import DongleNotRespondingError, run_radio
 
             reset_hint = (
-                "The USB Bluetooth dongle is not responding. Quit other JoyCon2Link instances, "
-                "unplug and reconnect the dongle, then restart JoyCon2Link."
+                "The USB Bluetooth dongle is not responding. Quit other JoyCon2Link instances "
+                "and select Restart USB dongle in Settings → USB Dongle. "
+                "If Windows cannot restart it, try unplugging it."
             )
 
             if cfg.backend == "bumble":
@@ -197,6 +198,15 @@ async def console_main(cfg: AppConfig, hub: Hub) -> None:
 
 def run(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if sys.platform == "win32" and "--wait-for-exit" in argv:
+        from joycon2link.setup.dongle_restart import wait_for_previous_session
+
+        index = argv.index("--wait-for-exit")
+        if index + 1 >= len(argv) or not argv[index + 1].isdigit():
+            return 1
+        if not wait_for_previous_session(int(argv[index + 1])):
+            return 1
+        del argv[index:index + 2]
     config_path = None
     if "--config" in argv:
         index = argv.index("--config")
@@ -205,6 +215,25 @@ def run(argv: list[str] | None = None) -> int:
     from pathlib import Path
 
     cfg = load_config(Path(config_path) if config_path else None)
+    if sys.platform == "win32" and cfg.backend in {"auto", "bumble"} and cfg.request_admin_on_start and not {
+        "--help", "-h", "--list-usb", "--console",
+    }.intersection(argv):
+        from joycon2link.setup.dongle_restart import is_elevated, start_elevated_session
+
+        if not is_elevated():
+            from joycon2link.ble.dongles import KNOWN_GOOD_IDS, choose_dongle
+            from joycon2link.ble.radio import enumerate_usb
+
+            try:
+                choice = choose_dongle(
+                    enumerate_usb(), "auto" if cfg.backend == "auto" else cfg.dongle_select,
+                    force_rtk=cfg.force_rtk, allow_denied=cfg.allow_denied,
+                )
+            except Exception:
+                log.debug("Dedicated adapter unavailable for startup elevation", exc_info=True)
+            else:
+                if choice.device.vidpid in KNOWN_GOOD_IDS and start_elevated_session():
+                    return 0
 
     # Arm the fault log before anything heavy is imported. A native crash in the
     # BLE/USB layer otherwise kills the process with the text log stopping

@@ -163,6 +163,7 @@ class Hub:
         self.on_output = None
         self.log: deque[str] = deque(maxlen=14)
         self.dongle_text = "dongle not open"
+        self.usb_dongle_id: tuple[int, int] | None = None
         self.dsu_text = "DSU off"
         self.banner = ""
         self.pair_generation = 0

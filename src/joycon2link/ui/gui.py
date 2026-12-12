@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from joycon2link.ble.dongles import KNOWN_GOOD_IDS
+
 from joycon2link.config import bundle_root, save_config
 from joycon2link.hub import Hub
 from joycon2link.input.mouse_mode import normalize_mouse_combo
@@ -19,7 +21,7 @@ from joycon2link.ui.pad_art import MotionBox, PadCanvas, PadSlot
 from joycon2link.ui.summary import battery_text, connection_summary
 
 try:
-    from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
+    from PySide6.QtCore import QEvent, QProcess, QSettings, Qt, QTimer, Signal
     from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
     from PySide6.QtWidgets import (
         QApplication,
@@ -679,6 +681,11 @@ class SettingsDialog(QDialog):
         self.check_updates = QPushButton("Check for updates now")
         self.check_updates.clicked.connect(self._check_for_updates)
         form.addRow("", self.check_updates)
+        self.admin_at_start = QCheckBox("Ask for administrator access at startup")
+        self.admin_at_start.setChecked(cfg.request_admin_on_start)
+        self.admin_at_start.setToolTip(
+            "Windows asks once when JoyCon2Link opens so USB dongle restarts can run without a second prompt."
+        )
 
         self.accel = [QLineEdit(part) for part in cfg.accel_map]
         self.gyro = [QLineEdit(part) for part in cfg.gyro_map]
@@ -883,6 +890,41 @@ class SettingsDialog(QDialog):
             scroll.setWidgetResizable(True)
             scroll.setWidget(_wrap(layout))
             tabs.addTab(scroll, label)
+        self.usb_adapter = None
+        if sys.platform == "win32":
+            from joycon2link.ui.wizard import dedicated_adapters, populate_adapter_choices
+
+            dongle_page = QVBoxLayout()
+            dongle_controls = QVBoxLayout()
+            self.usb_adapter = QComboBox()
+            self.usb_adapter.setAccessibleName("Dedicated USB adapter")
+            self.usb_adapter.setToolTip("Choose the receiver in Dedicated USB mode. Auto selects it for you.")
+            adapters = dedicated_adapters() if cfg.backend in {"auto", "bumble"} else {}
+            populate_adapter_choices(self.usb_adapter, adapters, cfg.dongle_select)
+            self.usb_adapter.setEnabled(cfg.backend == "bumble")
+            dongle_page.addWidget(self.usb_adapter)
+            dongle_controls.addWidget(self.admin_at_start)
+            restart = QPushButton("Restart USB dongle")
+            dongle_controls.addWidget(restart, alignment=Qt.AlignmentFlag.AlignLeft)
+            controls = _wrap(dongle_controls)
+            enabled = cfg.backend in {"auto", "bumble"} and hub.usb_dongle_id in KNOWN_GOOD_IDS
+            controls.setEnabled(enabled)
+            dongle_page.addWidget(controls)
+            status = QLabel("" if enabled else "Select a supported dedicated USB adapter in Connection setup.")
+            status.setWordWrap(True)
+            dongle_page.addWidget(status)
+            dongle_page.addStretch(1)
+            tabs.addTab(_wrap(dongle_page), "USB Dongle")
+            if enabled and isinstance(parent, MainWindow):
+                restart.clicked.connect(lambda: parent.restart_usb_dongle(self))
+                parent.dongle_restart_status.connect(status.setText)
+                process = parent.dongle_restart_process
+                restart.setEnabled(process.state() == QProcess.ProcessState.NotRunning)
+                process.stateChanged.connect(
+                    lambda state: restart.setEnabled(state == QProcess.ProcessState.NotRunning)
+                )
+            else:
+                restart.setEnabled(False)
         root.addWidget(tabs)
         root.addWidget(buttons)
 
@@ -958,6 +1000,12 @@ class SettingsDialog(QDialog):
         cfg.lichii_direct = direct
         cfg.ask_output_mode = self.ask_mode.isChecked()
         cfg.automatic_updates = self.updates.isChecked()
+        cfg.request_admin_on_start = self.admin_at_start.isChecked()
+        adapter_changed = False
+        if self.usb_adapter is not None and self.usb_adapter.isEnabled():
+            selected_adapter = str(self.usb_adapter.currentData())
+            adapter_changed = selected_adapter != cfg.dongle_select
+            cfg.dongle_select = selected_adapter
         dsu_changed = int(self.port.value()) != cfg.dsu_port
         cfg.accel_map = accel  # type: ignore[assignment]
         cfg.gyro_map = gyro  # type: ignore[assignment]
@@ -999,8 +1047,8 @@ class SettingsDialog(QDialog):
 
         message = f"{message} {set_console_visible(cfg.show_console)}"
         self.hub.note(message)
-        if mode_changed:
-            self.hub.set_banner("Restart JoyCon2Link to apply the selected output mode.")
+        if mode_changed or adapter_changed:
+            self.hub.set_banner("Restart JoyCon2Link to apply the new connection settings.")
         self.hub.apply_runtime(cfg, dsu_endpoint_changed=dsu_changed)
         parent = self.parent()
         if parent is not None and hasattr(parent, "apply_layout_hotkey"):
@@ -1023,6 +1071,8 @@ def _row(*widgets) -> QWidget:
 
 
 class MainWindow(QMainWindow):
+    dongle_restart_status = Signal(str)
+
     def __init__(self, hub: Hub, stop_event) -> None:
         super().__init__()
         self.hub = hub
@@ -1087,6 +1137,9 @@ class MainWindow(QMainWindow):
         self.dsu.setWordWrap(True)
         meta_layout.addWidget(self.dongle)
         meta_layout.addWidget(self.dsu)
+        self.dongle_restart_process = QProcess(self)
+        self.dongle_restart_process.finished.connect(self._dongle_restart_finished)
+        self.dongle_restart_process.errorOccurred.connect(self._dongle_restart_error)
         outer.addWidget(meta)
 
         self.banner = QFrame()
@@ -1262,6 +1315,64 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self) -> None:
         SettingsDialog(self.hub, self).exec()
+
+    def restart_usb_dongle(self, parent: QWidget) -> None:
+        from joycon2link.setup.dongle_restart import is_elevated, restart_command, start_elevated_session
+
+        vidpid = self.hub.usb_dongle_id
+        if vidpid not in KNOWN_GOOD_IDS or self.dongle_restart_process.state() != QProcess.ProcessState.NotRunning:
+            return
+        vendor, product = vidpid
+        elevated = is_elevated()
+        dialog = QMessageBox(parent)
+        dialog.setWindowTitle("Restart USB Bluetooth dongle")
+        dialog.setText(f"Restart the selected USB Bluetooth dongle ({vendor:04X}:{product:04X})?")
+        dialog.setInformativeText(
+            "This disconnects its controllers. To approve only once, reopen JoyCon2Link as "
+            "administrator for this session, then select Restart USB dongle again."
+            if not elevated else "This disconnects its controllers."
+        )
+        restart = dialog.addButton("Restart dongle" if elevated else "Ask for this restart",
+                                   QMessageBox.ButtonRole.AcceptRole)
+        session = None
+        if not elevated:
+            session = dialog.addButton("Ask once for this session", QMessageBox.ButtonRole.ActionRole)
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+        if session is not None and clicked is session:
+            if start_elevated_session():
+                self.shutdown()
+            else:
+                self._show_dongle_restart_status("JoyCon2Link was not reopened as administrator.")
+            return
+        if clicked is not restart:
+            return
+        program, arguments = restart_command(vidpid, elevated=elevated)
+        self._show_dongle_restart_status("Waiting for Windows to restart the USB Bluetooth dongle…")
+        self.dongle_restart_process.start(program, arguments)
+
+    def _show_dongle_restart_status(self, status: str) -> None:
+        self.hub.set_banner(status)
+        self.dongle_restart_status.emit(status)
+
+    def _dongle_restart_finished(self, code: int, status: QProcess.ExitStatus) -> None:
+        messages = {
+            0: "Windows restarted the USB dongle. Quit and reopen JoyCon2Link to reconnect.",
+            3: "Windows could not list USB devices.",
+            4: "The selected USB Bluetooth dongle could not be found.",
+            5: "More than one matching dongle is connected. Leave only the intended adapter plugged in.",
+            6: "USB dongle restart was canceled.",
+        }
+        fallback = "Windows could not restart the USB dongle. Quit other JoyCon2Link instances, then retry."
+        self._show_dongle_restart_status(
+            messages.get(code, fallback) if status == QProcess.ExitStatus.NormalExit else fallback
+        )
+
+    def _dongle_restart_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            self._show_dongle_restart_status("Could not start the Windows USB dongle restart tool.")
 
     def _open_setup(self) -> None:
         from joycon2link.ui.wizard import SetupWizard

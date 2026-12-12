@@ -222,6 +222,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     )
     for note in choice.notes:
         hub.note(note)
+    hub.usb_dongle_id = choice.device.vidpid
     hub.set_dongle(f"{choice.device.id_text}  {choice.moniker}")
     hub.note(f"opening {choice.moniker} (firmware {fw})")
 

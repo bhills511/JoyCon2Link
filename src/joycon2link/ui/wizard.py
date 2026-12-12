@@ -47,6 +47,25 @@ except ImportError as exc:  # pragma: no cover
     raise ImportError("PySide6 is required for the setup wizard.") from exc
 
 
+def dedicated_adapters():
+    from joycon2link.ble.radio import enumerate_usb
+
+    try:
+        return {dev.id_text: dev for dev in enumerate_usb()
+                if dev.vidpid in KNOWN_GOOD_IDS and dev.hci_interfaces()}
+    except Exception:
+        return {}
+
+
+def populate_adapter_choices(combo: QComboBox, adapters, previous: str) -> None:
+    combo.addItem("Choose a dedicated adapter automatically", "auto")
+    for usb_id, device in adapters.items():
+        combo.addItem(f"{device.product or 'Bluetooth adapter'} ({usb_id})", usb_id)
+    if previous != "auto" and combo.findData(previous) < 0:
+        combo.addItem(f"Saved adapter ({previous})", previous)
+    combo.setCurrentIndex(max(0, combo.findData(previous)))
+
+
 class SetupWizard(QDialog):
     def __init__(self, hub: Hub, parent=None, *, first_run: bool = False) -> None:
         super().__init__(parent)
@@ -69,14 +88,9 @@ class SetupWizard(QDialog):
         self.choices = QWidget()
         choice_col = QVBoxLayout(self.choices)
         self.group = QButtonGroup(self)
-        from joycon2link.ble.radio import enumerate_usb
         from joycon2link.ble.winrt_radio import winrt_available
 
-        try:
-            adapters = {dev.id_text: dev for dev in enumerate_usb()
-                        if dev.vidpid in KNOWN_GOOD_IDS and dev.hci_interfaces()}
-        except Exception:
-            adapters = {}
+        adapters = dedicated_adapters()
         winrt = winrt_available()
         for key, label, detail, available in (
             ("auto", "Auto (recommended)", "Try a supported dedicated adapter, then Windows Bluetooth.", True),
@@ -95,13 +109,7 @@ class SetupWizard(QDialog):
             if key == self._choice:
                 button.setChecked(True)
         self.adapter = QComboBox()
-        self.adapter.addItem("Choose a dedicated adapter automatically", "auto")
-        for usb_id, device in adapters.items():
-            self.adapter.addItem(f"{device.product or 'Bluetooth adapter'} ({usb_id})", usb_id)
-        previous = hub.cfg.dongle_select
-        if previous != "auto" and self.adapter.findData(previous) < 0:
-            self.adapter.addItem(f"Saved adapter ({previous})", previous)
-        self.adapter.setCurrentIndex(max(0, self.adapter.findData(previous)))
+        populate_adapter_choices(self.adapter, adapters, hub.cfg.dongle_select)
         choice_col.addWidget(self.adapter)
         self.group.buttonToggled.connect(lambda *_: self._update_adapter())
         self.bluetooth_settings = QPushButton("Open Windows Bluetooth settings")
