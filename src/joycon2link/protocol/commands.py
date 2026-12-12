@@ -57,6 +57,11 @@ def player_leds(mask: int) -> bytes:
     )
 
 
+def enable_grip_buttons() -> bytes:
+    """Enable GL/GR using command 0x08, subcommand 0x02, on the BLE channel."""
+    return bytes.fromhex("08 91 01 02 00 04 00 00 01 00 00 00")
+
+
 def vibration_sample(sample: int) -> bytes:
     return bytes([0x0A, 0x91, 0x01, 0x02, 0x00, 0x04, 0x00, 0x00, sample & 0xFF, 0x00, 0x00, 0x00])
 

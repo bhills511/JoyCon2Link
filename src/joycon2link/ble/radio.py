@@ -36,6 +36,7 @@ from joycon2link.hub import Hub
 from joycon2link.protocol.advertise import manufacturer_from_ad, parse_manufacturer
 from joycon2link.protocol.commands import (
     assert_no_pairing_write,
+    enable_grip_buttons,
     player_leds,
     report_rate_descriptor,
     session_writes,
@@ -741,6 +742,14 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     )
                     if index == 0:
                         await asyncio.sleep(cfg.feature_gap_s)
+                if model in (Model.LEFT, Model.RIGHT):
+                    try:
+                        await asyncio.wait_for(
+                            command_char.write_value(enable_grip_buttons(), with_response=False),
+                            3.0,
+                        )
+                    except Exception as exc:
+                        hub.note(f"Charging grip button setup failed (non-fatal): {exc}")
                 if vib_char is not None and cfg.connect_rumble:
                     try:
                         await asyncio.wait_for(
@@ -755,7 +764,6 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
 
                 async def pump_feedback() -> None:
                     while True:
-                        await feedback_event.wait()
                         feedback_event.clear()
                         while True:
                             batch = hub.drain_feedback(address)
@@ -765,12 +773,18 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                                 try:
                                     if kind == "rumble" and vib_char is not None:
                                         await _play_rumble(vib_char, payload)
+                                    elif kind == "grip_enable":
+                                        await asyncio.wait_for(
+                                            command_char.write_value(enable_grip_buttons(), with_response=False),
+                                            3.0,
+                                        )
                                     elif kind == "led" and command_char is not None:
                                         led = player_leds(int(payload))  # type: ignore[arg-type]
                                         assert_no_pairing_write(led)
                                         await command_char.write_value(led, with_response=False)
                                 except Exception as exc:
                                     hub.note(f"feedback failed: {exc}")
+                        await feedback_event.wait()
 
                 feedback_task = asyncio.create_task(pump_feedback())
                 silent = asyncio.get_running_loop().create_future()

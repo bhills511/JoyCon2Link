@@ -394,6 +394,9 @@ async def _session(
     session_writes,
     assert_no_pairing_write,
 ) -> None:
+    from joycon2link.protocol.commands import enable_grip_buttons
+    from joycon2link.protocol.ids import Model
+
     device = await bluetooth_device.from_bluetooth_address_async(numeric)
     if device is None:
         raise RuntimeError(f"Windows did not open {address}")
@@ -519,6 +522,17 @@ async def _session(
                 raise RuntimeError(f"setup write {index} failed ({status})")
             if index == 0:
                 await asyncio.sleep(cfg.feature_gap_s)
+        if model in (Model.LEFT, Model.RIGHT):
+            try:
+                writer = data_writer()
+                writer.write_bytes(bytearray(enable_grip_buttons()))
+                status = await asyncio.wait_for(
+                    command_char.write_value_async(writer.detach_buffer()), 3.0
+                )
+                if status != status_ok.SUCCESS:
+                    hub.note(f"Charging grip button setup failed (non-fatal): {status}")
+            except Exception as exc:
+                hub.note(f"Charging grip button setup failed (non-fatal): {exc}")
         await _tune_connection(device, service_uuid, status_ok, cache)
         log.info("winrt: %s command char props=%s input props=%s", address,
                  getattr(command_char.characteristic_properties, "value", command_char.characteristic_properties),
@@ -541,6 +555,18 @@ async def _session(
             while not stop.is_set():
                 batch = hub.drain_feedback(address)
                 for kind, payload in batch:
+                    if kind == "grip_enable":
+                        writer = data_writer()
+                        writer.write_bytes(bytearray(enable_grip_buttons()))
+                        try:
+                            status = await asyncio.wait_for(
+                                command_char.write_value_async(writer.detach_buffer()), 1.0
+                            )
+                            if status != status_ok.SUCCESS:
+                                log.info("winrt: %s %s write failed (%s)", address, kind, status)
+                        except Exception as exc:
+                            log.info("winrt: %s %s write failed (%s)", address, kind, exc)
+                        continue
                     if kind != "rumble" or vib is None:
                         continue
                     if payload == "mouse_toggle":

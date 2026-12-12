@@ -111,6 +111,7 @@ class LiveController:
     dsu_slot: int | None = None
     motion_available: bool | None = None
     raw_sticks: tuple | None = None
+    grip_report_state: bool | None = None
     # Motion before the wheel steering permutation, for the setup wizard.
     wheel_motion: MotionSample | None = None
     mouse_tracker: MouseTracker = field(default_factory=MouseTracker)
@@ -609,6 +610,7 @@ class Hub:
             live.has_input = False
             live.dsu_slot = None
             live.last_buttons = 0
+            live.grip_report_state = None
             live.output_buttons = None
             live.last_left = live.last_right = (0.0, 0.0)
             live.last_motion = live.wheel_motion = None
@@ -630,6 +632,15 @@ class Hub:
             live = self.controllers.get(address)
             if live is None or not live.connected:
                 return
+            if live.model in (Model.LEFT, Model.RIGHT) and len(data) == 63:
+                # In both wireless captures these two status bits cleared
+                # when the controller was seated in the charging grip.
+                seated = (data[7] & 0xC0) == 0
+                if seated != live.grip_report_state:
+                    live.grip_report_state = seated
+                    if seated:
+                        log.info("%s rail status changed; enabling grip buttons", live.model.label)
+                        self._feedback_one(address, "grip_enable", None)
             live.timing.push(host_time, report.counter)
             live.last_buttons = int(report.buttons)
             switch = live.model in (Model.LEFT, Model.RIGHT) and self.mode_gesture.feed(
