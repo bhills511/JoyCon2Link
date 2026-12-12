@@ -102,6 +102,9 @@ QPushButton#primary { background: #a74766; border: 1px solid #d77394; color: #ff
 QPushButton#primary:hover { background: #bb5274; }
 QFrame#pairCard { background: #181b22; border: 1px solid #2c313c; border-radius: 14px; }
 QLabel#batteryStatus { color: #a9ddc9; padding: 4px 8px; background: #222733; border-radius: 7px; }
+QLabel#controllerConnected {
+    color: #a9ddc9; background: #202f2b; border-radius: 7px; padding: 4px 8px;
+}
 QRadioButton#connectionOption { padding: 12px; border: 1px solid #343b4d; border-radius: 10px; }
 QRadioButton#connectionOption:checked { background: #382330; border: 1px solid #d77394; }
 QPlainTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
@@ -436,7 +439,7 @@ class _Half(QWidget):
         layout.setSpacing(4)
         self.title = QLabel("Joy-Con")
         self.title.setStyleSheet("font-size: 15px; font-weight: 650;")
-        self.state = QLabel("down")
+        self.state = QLabel("Disconnected")
         head = QHBoxLayout()
         head.addWidget(self.title)
         head.addStretch(1)
@@ -514,7 +517,12 @@ class _Half(QWidget):
         self.mouse_box.setVisible(bool(self._address))
         self.title.setText(str(info.get("label") or "Joy-Con"))
         connected = bool(info.get("connected"))
-        self.state.setText("connected" if connected else str(info.get("detail") or "down"))
+        state_name = "controllerConnected" if connected else "subtle"
+        if self.state.objectName() != state_name:
+            self.state.setObjectName(state_name)
+            self.state.style().unpolish(self.state)
+            self.state.style().polish(self.state)
+        self.state.setText("Connected" if connected else str(info.get("detail") or "Disconnected"))
         interval = info.get("interval_ms")
         iv = f"{interval:.2f} ms" if isinstance(interval, (int, float)) else "—"
         from joycon2link.ui.summary import battery_text
@@ -1056,9 +1064,10 @@ class MainWindow(QMainWindow):
         self._layout_key: tuple | None = None
 
         self.log_toggle = QCheckBox("Show event log")
-        self.log_toggle.setChecked(True)
+        self.log_toggle.setChecked(False)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
+        self.log.hide()
         self.log.setMinimumHeight(72)
         self.log.setFont(QFont("Cascadia Mono", 10))
         log_page = QWidget()
@@ -1072,7 +1081,7 @@ class MainWindow(QMainWindow):
         self.splitter.addWidget(log_page)
         self.splitter.setStretchFactor(0, 5)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([480, 140])
+        self.splitter.setSizes([580, 36])
         outer.addWidget(self.splitter, 1)
 
         self._build_tray()
