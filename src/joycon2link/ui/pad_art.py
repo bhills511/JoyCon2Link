@@ -41,10 +41,10 @@ DEBOSS = QColor("#1c212b")
 
 
 # Logical canvases. The widget is a uniform scale of these, never a stretch.
-# Joy-Con 2 is 100×260 (1:2.6). A pro body is 310×200 (1.55:1).
+# Joy-Con 2 is 100×250 (1:2.5). A pro body is 310×200 (1.55:1).
 _DESIGN = {
-    "joycon2-l": (100, 260),
-    "joycon2-r": (100, 260),
+    "joycon2-l": (100, 250),
+    "joycon2-r": (100, 250),
     "joycon1-l": (100, 220),
     "joycon1-r": (100, 220),
     "pro": (310, 200),
@@ -325,7 +325,7 @@ def _rounded_outline(rect: QRectF, tl: float, tr: float, br: float, bl: float) -
     return path
 
 
-def _joycon_outline(rect: QRectF, left: bool) -> QPainterPath:
+def _joycon_outline(rect: QRectF, left: bool, second: bool) -> QPainterPath:
     """Straight rail edge on the inner side, softly rounded outer shell.
 
     Real Joy-Con corners are not equal: the outer shoulder is the tightest,
@@ -333,9 +333,9 @@ def _joycon_outline(rect: QRectF, left: bool) -> QPainterPath:
     the rail is a machined metal bar.
     """
 
-    outer = rect.width() * 0.26
-    bottom = rect.width() * 0.30
-    inner = rect.width() * 0.10
+    outer = rect.width() * (0.31 if second else 0.26)
+    bottom = rect.width() * (0.35 if second else 0.30)
+    inner = rect.width() * (0.16 if second else 0.10)
     if left:
         return _rounded_outline(rect, outer, inner, inner, bottom)
     return _rounded_outline(rect, inner, outer, bottom, inner)
@@ -380,7 +380,7 @@ def outline_for(kind: str) -> QPainterPath:
 
     body = _body_rect(kind)
     if kind.startswith("joycon"):
-        return _joycon_outline(body, kind.endswith("-l"))
+        return _joycon_outline(body, kind.endswith("-l"), kind.startswith("joycon2"))
     if kind == "pro":
         return _pro_outline(body)
     if kind in ("ds4", "dualsense"):
@@ -480,7 +480,7 @@ def _paint_joycon(
     left = kind.endswith("-l")
     second = kind.startswith("joycon2")
     body = _body_rect(kind)
-    _shell(painter, _joycon_outline(body, left), body, left)
+    _shell(painter, _joycon_outline(body, left, second), body, left)
 
     rail = _joycon_rail(body, left, second)
     painter.setPen(QPen(RAIL_LIT, 1.0))
