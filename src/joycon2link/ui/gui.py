@@ -1572,14 +1572,13 @@ def run_gui(hub: Hub, stop_event, *, start_worker=None, start_minimized: bool = 
     app.setWindowIcon(_app_icon())
     app.setStyleSheet(STYLESHEET)
     window = MainWindow(hub, stop_event)
-    if not skip_setup and not hub.cfg.setup_complete:
-        from joycon2link.ui.wizard import SetupWizard
-
-        SetupWizard(hub, window, first_run=True).exec()
+    needs_setup = not skip_setup and not hub.cfg.setup_complete
+    if needs_setup:
+        hub.set_banner("Open Connection setup to choose a Bluetooth connection or enable Lichii Direct.")
     if start_worker is not None:
         start_worker()
         window.apply_layout_hotkey()
-    if start_minimized or hub.cfg.start_minimized:
+    if (start_minimized or hub.cfg.start_minimized) and not needs_setup:
         window.hide()
     else:
         window.show()
