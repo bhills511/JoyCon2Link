@@ -97,11 +97,23 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     watcher.start()
 
     async def radio() -> None:
+        dongle_timed_out = False
         if cfg.backend in {"auto", "bumble"}:
-            from joycon2link.ble.radio import run_radio
+            from joycon2link.ble.radio import DongleNotRespondingError, run_radio
+
+            reset_hint = (
+                "The USB Bluetooth dongle is not responding. Quit other JoyCon2Link instances, "
+                "unplug and reconnect the dongle, then restart JoyCon2Link."
+            )
 
             if cfg.backend == "bumble":
-                await run_radio(cfg, hub, stop)
+                try:
+                    await run_radio(cfg, hub, stop)
+                except DongleNotRespondingError:
+                    log.exception("Dedicated adapter startup timed out")
+                    hub.set_dongle("USB Bluetooth dongle not responding")
+                    hub.set_banner(reset_hint)
+                    await stop.wait()
                 return
             from joycon2link.ble.dongles import DongleSelectionError, choose_dongle
             from joycon2link.ble.radio import enumerate_usb
@@ -117,6 +129,12 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 try:
                     await run_radio(cfg, hub, stop)
                     return
+                except DongleNotRespondingError:
+                    if stop.is_set():
+                        return
+                    dongle_timed_out = True
+                    log.exception("Auto: dedicated adapter startup timed out")
+                    hub.set_banner(f"{reset_hint} Auto is trying Windows Bluetooth.")
                 except Exception:
                     if stop.is_set():
                         return
@@ -131,7 +149,10 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             except Exception:
                 log.exception("Windows Bluetooth unavailable")
                 hub.set_dongle("Windows Bluetooth unavailable")
-                hub.set_banner("Open Setup to select a different Bluetooth connection.")
+                if dongle_timed_out:
+                    hub.set_banner(reset_hint)
+                else:
+                    hub.set_banner("Open Setup to select a different Bluetooth connection.")
                 await stop.wait()
         else:
             hub.set_dongle("Windows HID only. No Zadig and no Joy-Con 2 radio.")

@@ -56,6 +56,10 @@ from joycon2link.input.reconnect import SilenceWatch, classify_connect_error
 log = logging.getLogger(__name__)
 
 
+class DongleNotRespondingError(RuntimeError):
+    """The USB adapter opened but repeatedly timed out during Bluetooth startup."""
+
+
 def enumerate_usb() -> list[UsbDev]:
     from bumble.transport.usb import load_libusb
 
@@ -235,6 +239,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     # a previous session closed (it alternates run to run). Reopen and retry.
     transport = None
     device = None
+    startup_timeouts = 0
     for attempt in range(1, 5):
         transport = await open_transport(choice.moniker)
         device = Device.with_hci(
@@ -247,6 +252,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             await asyncio.wait_for(device.power_on(), 6.0)
             break
         except Exception as exc:
+            startup_timeouts += isinstance(exc, TimeoutError)
             hub.note(f"radio start attempt {attempt} failed ({type(exc).__name__}); reopening")
             try:
                 await transport.close()
@@ -254,7 +260,9 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 pass
             await asyncio.sleep(0.5)
     else:
-        raise RuntimeError("the Bluetooth dongle did not answer after 4 tries; replug it")
+        if startup_timeouts == 4:
+            raise DongleNotRespondingError("The USB Bluetooth dongle timed out on all four startup attempts.")
+        raise RuntimeError("The USB Bluetooth dongle could not start after four attempts.")
     hub.note("radio powered on")
     async with transport:
         device.pairing_config_factory = lambda _connection: PairingConfig(
