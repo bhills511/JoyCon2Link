@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
@@ -44,7 +45,10 @@ def _newest_release(releases: object) -> str | None:
     return latest
 
 
-def check_for_updates(parent: QWidget, cfg: AppConfig) -> None:
+def check_for_updates(
+    parent: QWidget, cfg: AppConfig, *, on_finished: Callable[[], None] | None = None
+) -> None:
+    manual = on_finished is not None
     manager = QNetworkAccessManager(parent)
     request = QNetworkRequest(QUrl(_RELEASES))
     request.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, f"JoyCon2Link/{__version__}")
@@ -53,17 +57,28 @@ def check_for_updates(parent: QWidget, cfg: AppConfig) -> None:
 
     def finished() -> None:
         try:
-            if reply.error() != QNetworkReply.NetworkError.NoError or not cfg.automatic_updates:
+            if not manual and not cfg.automatic_updates:
+                return
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                if manual:
+                    QMessageBox.warning(parent, "JoyCon2Link update", "Could not check for updates.")
                 return
             releases = json.loads(bytes(reply.readAll()))
-        except (ValueError, UnicodeError):
-            return
+            if not isinstance(releases, list):
+                raise ValueError("Invalid releases response")
+            tag = _newest_release(releases)
+            if tag is not None:
+                _offer_update(parent, cfg, tag)
+            elif manual:
+                QMessageBox.information(parent, "JoyCon2Link update", "You're up to date.")
+        except ValueError:
+            if manual:
+                QMessageBox.warning(parent, "JoyCon2Link update", "Could not read the release list.")
         finally:
             reply.deleteLater()
             manager.deleteLater()
-        tag = _newest_release(releases)
-        if tag is not None:
-            _offer_update(parent, cfg, tag)
+            if on_finished is not None:
+                on_finished()
 
     reply.finished.connect(finished)
 
@@ -72,7 +87,10 @@ def _offer_update(parent: QWidget, cfg: AppConfig, tag: str) -> None:
     dialog = QMessageBox(parent)
     dialog.setWindowTitle("JoyCon2Link update")
     dialog.setText(f"JoyCon2Link {tag.removeprefix('v')} is available.")
-    dialog.setInformativeText("Open the official release page to download the Windows setup.")
+    dialog.setInformativeText(
+        "Open the official release page to download the Windows setup. "
+        "After installing the update, restart JoyCon2Link to use the new version."
+    )
     download = dialog.addButton("Open download", QMessageBox.ButtonRole.AcceptRole)
     later = dialog.addButton("Later", QMessageBox.ButtonRole.RejectRole)
     dialog.setDefaultButton(later)

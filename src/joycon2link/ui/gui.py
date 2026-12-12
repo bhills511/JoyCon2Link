@@ -676,6 +676,9 @@ class SettingsDialog(QDialog):
         self.updates = QCheckBox("Check for updates automatically")
         self.updates.setChecked(cfg.automatic_updates)
         form.addRow("", self.updates)
+        self.check_updates = QPushButton("Check for updates now")
+        self.check_updates.clicked.connect(self._check_for_updates)
+        form.addRow("", self.check_updates)
 
         self.accel = [QLineEdit(part) for part in cfg.accel_map]
         self.gyro = [QLineEdit(part) for part in cfg.gyro_map]
@@ -882,6 +885,20 @@ class SettingsDialog(QDialog):
             tabs.addTab(scroll, label)
         root.addWidget(tabs)
         root.addWidget(buttons)
+
+    def _check_for_updates(self) -> None:
+        from joycon2link.ui.updates import check_for_updates
+
+        cfg = self.hub.cfg
+        automatic_before = cfg.automatic_updates
+        self.check_updates.setEnabled(False)
+
+        def finished() -> None:
+            if cfg.automatic_updates != automatic_before:
+                self.updates.setChecked(cfg.automatic_updates)
+            self.check_updates.setEnabled(True)
+
+        check_for_updates(self, cfg, on_finished=finished)
 
     def _save_profile(self) -> None:
         self.hub.save_profile("kart")
@@ -1337,7 +1354,7 @@ class MainWindow(QMainWindow):
 
     def _sync_cards(self, controllers: tuple[dict, ...]) -> None:
         rows = list(controllers) or [
-            {           {
+            {
                 "label": "No controller yet",
                 "address": "",
                 "model": "",
