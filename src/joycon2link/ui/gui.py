@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from joycon2link.config import save_config
+from joycon2link.config import bundle_root, save_config
 from joycon2link.hub import Hub
 from joycon2link.input.mouse_mode import normalize_mouse_combo
 from joycon2link.protocol.motion import parse_axis
@@ -47,6 +47,7 @@ try:
         QSpinBox,
         QSplitter,
         QSystemTrayIcon,
+        QTabWidget,
         QVBoxLayout,
         QWidget,
     )
@@ -660,6 +661,21 @@ class SettingsDialog(QDialog):
         cfg = hub.cfg
         form = QFormLayout()
         form.setSpacing(10)
+        manual = QFormLayout()
+        manual.setSpacing(10)
+
+        self.output_mode = QComboBox()
+        self.output_mode.addItem("Manual / DSU", False)
+        self.output_mode.addItem("Lichii Direct", True)
+        self.output_mode.setCurrentIndex(int(cfg.lichii_direct))
+        self.output_mode.setToolTip("Changes take effect after restarting JoyCon2Link.")
+        form.addRow("Output mode", self.output_mode)
+        self.ask_mode = QCheckBox("Ask which output mode to use at startup")
+        self.ask_mode.setChecked(cfg.ask_output_mode)
+        form.addRow("", self.ask_mode)
+        self.updates = QCheckBox("Check for updates automatically")
+        self.updates.setChecked(cfg.automatic_updates)
+        form.addRow("", self.updates)
 
         self.accel = [QLineEdit(part) for part in cfg.accel_map]
         self.gyro = [QLineEdit(part) for part in cfg.gyro_map]
@@ -669,8 +685,8 @@ class SettingsDialog(QDialog):
             accel_row.addWidget(box)
         for box in self.gyro:
             gyro_row.addWidget(box)
-        form.addRow("Accel map", _wrap(accel_row))
-        form.addRow("Gyro map", _wrap(gyro_row))
+        manual.addRow("Accel map", _wrap(accel_row))
+        manual.addRow("Gyro map", _wrap(gyro_row))
 
         self.deadzone = QDoubleSpinBox()
         self.deadzone.setRange(0.0, 0.40)
@@ -682,7 +698,7 @@ class SettingsDialog(QDialog):
         self.port = QSpinBox()
         self.port.setRange(1, 65535)
         self.port.setValue(cfg.dsu_port)
-        form.addRow("DSU port", self.port)
+        manual.addRow("DSU port", self.port)
 
         self.hold = QSlider(Qt.Orientation.Horizontal)
         self.hold.setRange(5, 50)
@@ -692,7 +708,7 @@ class SettingsDialog(QDialog):
         hold_row = QHBoxLayout()
         hold_row.addWidget(self.hold, 1)
         hold_row.addWidget(self.hold_label)
-        form.addRow("Recalibrate hold", _wrap(hold_row))
+        manual.addRow("Recalibrate hold", _wrap(hold_row))
 
         self.which = QComboBox()
         for label, value in (
@@ -704,11 +720,11 @@ class SettingsDialog(QDialog):
             self.which.addItem(label, value)
         index = max(0, self.which.findData(cfg.recal_buttons))
         self.which.setCurrentIndex(index)
-        form.addRow("Recalibrate buttons", self.which)
+        manual.addRow("Recalibrate buttons", self.which)
 
         self.passthrough = QCheckBox("Keep sending Capture / C to the game after the hold")
         self.passthrough.setChecked(cfg.recal_passthrough)
-        form.addRow("", self.passthrough)
+        manual.addRow("", self.passthrough)
 
         self.close_tray = QCheckBox("Close button hides to the tray")
         self.close_tray.setChecked(cfg.close_to_tray)
@@ -724,7 +740,7 @@ class SettingsDialog(QDialog):
         self.dual_motion.addItem("Right Joy-Con", "right")
         self.dual_motion.addItem("Left Joy-Con", "left")
         self.dual_motion.setCurrentIndex(0 if cfg.dual_motion != "left" else 1)
-        form.addRow("Motion 1 (slot 0)", self.dual_motion)
+        manual.addRow("Motion 1 (slot 0)", self.dual_motion)
         self.claim_pairing = QCheckBox("Pairs were taken over by this PC (Joy-Con 2 wakes here)")
         self.claim_pairing.setChecked(bool(cfg.claim_pairing))
         self.claim_pairing.setToolTip(
@@ -745,8 +761,8 @@ class SettingsDialog(QDialog):
                 "Extra quarter turn for a Joy-Con held sideways. Watch the card: its detail "
                 "line says which way the stick is being sent while you tilt it."
             )
-        form.addRow("Left Joy-Con sideways", self.sideways_l)
-        form.addRow("Right Joy-Con sideways", self.sideways_r)
+        manual.addRow("Left Joy-Con sideways", self.sideways_l)
+        manual.addRow("Right Joy-Con sideways", self.sideways_r)
         self.steer_l = QComboBox()
         self.steer_r = QComboBox()
         self.steer_invert_l = QCheckBox("Flip steering")
@@ -768,9 +784,9 @@ class SettingsDialog(QDialog):
             "that moves is the one that steers."
         )
         self.measure_wheel.clicked.connect(self._measure_wheel)
-        form.addRow("Left wheel steering", _row(self.steer_l, self.steer_invert_l))
-        form.addRow("Right wheel steering", _row(self.steer_r, self.steer_invert_r))
-        form.addRow("", self.measure_wheel)
+        manual.addRow("Left wheel steering", _row(self.steer_l, self.steer_invert_l))
+        manual.addRow("Right wheel steering", _row(self.steer_r, self.steer_invert_r))
+        manual.addRow("", self.measure_wheel)
         self.mode_hold = QDoubleSpinBox()
         self.mode_hold.setRange(0.4, 4.0)
         self.mode_hold.setSingleStep(0.1)
@@ -787,7 +803,7 @@ class SettingsDialog(QDialog):
             self.mode_buttons.addItem(label, value)
         index = self.mode_buttons.findData(str(cfg.mode_hold_buttons))
         self.mode_buttons.setCurrentIndex(index if index >= 0 else 0)
-        form.addRow("Switch grip hold", _row(self.mode_hold, self.mode_buttons))
+        manual.addRow("Switch grip hold", _row(self.mode_hold, self.mode_buttons))
         self.direct_local_shortcuts = QCheckBox("Keep JoyCon2Link shortcuts active in Lichii Direct")
         self.direct_local_shortcuts.setChecked(cfg.direct_local_shortcuts)
         form.addRow("Lichii Direct", self.direct_local_shortcuts)
@@ -821,10 +837,10 @@ class SettingsDialog(QDialog):
             "Stores the current layout, sideways turns and steering axes under [profiles.kart]."
         )
         self.save_profile.clicked.connect(self._save_profile)
-        form.addRow("", self.save_profile)
+        manual.addRow("", self.save_profile)
         self.hotkey = QLineEdit(cfg.layout_hotkey)
         self.hotkey.setPlaceholderText("off — example ctrl+alt+j")
-        form.addRow("Layout hotkey", self.hotkey)
+        manual.addRow("Layout hotkey", self.hotkey)
         flags = QVBoxLayout()
         for box in (self.close_tray, self.min_tray, self.start_min, self.start_win, self.show_console):
             flags.addWidget(box)
@@ -842,13 +858,29 @@ class SettingsDialog(QDialog):
         )
         hint.setWordWrap(True)
         hint.setObjectName("subtle")
-        root.addWidget(hint)
-        contents = QWidget()
-        contents.setLayout(form)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(contents)
-        root.addWidget(scroll)
+        manual_panel = _wrap(manual)
+        manual_page = QVBoxLayout()
+        manual_status = QLabel("Manual settings are disabled while Lichii Direct is selected.")
+        manual_status.setWordWrap(True)
+        manual_page.addWidget(manual_status)
+        manual_page.addWidget(hint)
+        manual_page.addWidget(manual_panel)
+        manual_page.addStretch(1)
+
+        def sync_manual(_index: int = 0) -> None:
+            direct = bool(self.output_mode.currentData()) or self.hub.direct is not None
+            manual_panel.setEnabled(not direct)
+            manual_status.setVisible(direct)
+
+        self.output_mode.currentIndexChanged.connect(sync_manual)
+        sync_manual()
+        tabs = QTabWidget()
+        for label, layout in (("General", form), ("Manual", manual_page)):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(_wrap(layout))
+            tabs.addTab(scroll, label)
+        root.addWidget(tabs)
         root.addWidget(buttons)
 
     def _save_profile(self) -> None:
@@ -904,6 +936,11 @@ class SettingsDialog(QDialog):
                 QMessageBox.warning(self, "Mouse shortcut", str(exc))
                 self.mouse_combo.setFocus()
                 return
+        direct = bool(self.output_mode.currentData())
+        mode_changed = direct != cfg.lichii_direct
+        cfg.lichii_direct = direct
+        cfg.ask_output_mode = self.ask_mode.isChecked()
+        cfg.automatic_updates = self.updates.isChecked()
         dsu_changed = int(self.port.value()) != cfg.dsu_port
         cfg.accel_map = accel  # type: ignore[assignment]
         cfg.gyro_map = gyro  # type: ignore[assignment]
@@ -945,6 +982,8 @@ class SettingsDialog(QDialog):
 
         message = f"{message} {set_console_visible(cfg.show_console)}"
         self.hub.note(message)
+        if mode_changed:
+            self.hub.set_banner("Restart JoyCon2Link to apply the selected output mode.")
         self.hub.apply_runtime(cfg, dsu_endpoint_changed=dsu_changed)
         parent = self.parent()
         if parent is not None and hasattr(parent, "apply_layout_hotkey"):
@@ -1573,8 +1612,29 @@ def _hidhide_missing(message: str) -> bool:
     return "not installed" in text or "does not cloak" in text or "windows driver" in text
 
 
+def _ask_output_mode(parent: QWidget, hub: Hub) -> None:
+    cfg = hub.cfg
+    dialog = QMessageBox(parent)
+    dialog.setWindowTitle("JoyCon2Link output")
+    dialog.setText("Which output mode would you like to use?")
+    dialog.setInformativeText("Lichii Direct requires a compatible Lichii build. Manual uses virtual controllers and DSU.")
+    direct = dialog.addButton("Lichii Direct", QMessageBox.ButtonRole.AcceptRole)
+    manual = dialog.addButton("Manual / DSU", QMessageBox.ButtonRole.AcceptRole)
+    dialog.addButton(QMessageBox.StandardButton.Cancel)
+    dialog.setDefaultButton(direct if cfg.lichii_direct else manual)
+    remember = QCheckBox("Never ask me again")
+    dialog.setCheckBox(remember)
+    dialog.exec()
+    clicked = dialog.clickedButton()
+    if clicked not in (direct, manual):
+        return
+    cfg.lichii_direct = clicked is direct
+    cfg.ask_output_mode = not remember.isChecked()
+    save_config(cfg.config_path or bundle_root() / "joycon2link.toml", cfg)
+
+
 def run_gui(hub: Hub, stop_event, *, start_worker=None, start_minimized: bool = False,
-            skip_setup: bool = False) -> None:
+            skip_setup: bool = False, force_direct: bool = False) -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setQuitOnLastWindowClosed(False)
@@ -1585,6 +1645,12 @@ def run_gui(hub: Hub, stop_event, *, start_worker=None, start_minimized: bool = 
         from joycon2link.ui.wizard import SetupWizard
 
         SetupWizard(hub, window, first_run=True).exec()
+    elif not skip_setup and not force_direct and hub.cfg.ask_output_mode:
+        _ask_output_mode(window, hub)
+    if hub.cfg.automatic_updates:
+        from joycon2link.ui.updates import check_for_updates
+
+        QTimer.singleShot(0, lambda: check_for_updates(window, hub.cfg))
     if start_worker is not None:
         start_worker()
         window.apply_layout_hotkey()

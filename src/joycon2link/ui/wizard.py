@@ -108,8 +108,16 @@ class SetupWizard(QDialog):
         self.bluetooth_settings.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl("ms-settings:bluetooth"))
         )
-        self.direct = QCheckBox("Enable JoyCon2Link Direct output")
-        self.direct.setChecked(hub.cfg.lichii_direct or hub.direct is not None)
+        self.direct = QComboBox()
+        self.direct.setAccessibleName("Output mode")
+        self.direct.addItem("Manual / DSU", False)
+        self.direct.addItem("Lichii Direct", True)
+        self.direct.setCurrentIndex(int(hub.cfg.lichii_direct or hub.direct is not None))
+        self.remember_mode = QCheckBox("Never ask me again about Direct or Manual mode")
+        self.remember_mode.setChecked(not hub.cfg.ask_output_mode)
+        self.mute_updates = QCheckBox("Never ask me again about updates")
+        self.mute_updates.setChecked(not hub.cfg.automatic_updates)
+        self.mute_updates.setToolTip("Turns off automatic update checks. You can re-enable them in Settings.")
         self.driver_setup = QPushButton("Set up dedicated adapter with Zadig")
         self.driver_setup.clicked.connect(self._driver_setup)
         self.check_lichii = QPushButton("Check existing Lichii")
@@ -121,6 +129,8 @@ class SetupWizard(QDialog):
         root.addWidget(self.choices)
         root.addWidget(self.bluetooth_settings)
         root.addWidget(self.direct)
+        root.addWidget(self.remember_mode)
+        root.addWidget(self.mute_updates)
         for action in (self.driver_setup, self.check_lichii, self.install_lichii):
             root.addWidget(action)
         row = QHBoxLayout()
@@ -158,6 +168,8 @@ class SetupWizard(QDialog):
         self._update_adapter()
         self.bluetooth_settings.setVisible(self._page == 2 and self._selected() in {"auto", "winrt", "hid"})
         self.direct.setVisible(self._page == 3)
+        self.remember_mode.setVisible(self._page == 3)
+        self.mute_updates.setVisible(self._page == 3)
         self.driver_setup.setVisible(self._page == 2 and self._selected() in {"auto", "bumble"})
         self.check_lichii.setVisible(self._page == 3)
         self.install_lichii.setVisible(self._page == 3)
@@ -244,7 +256,7 @@ class SetupWizard(QDialog):
             QMessageBox.warning(self, "Could not check Lichii", str(exc))
             return
         if supported:
-            self.direct.setChecked(True)
+            self.direct.setCurrentIndex(1)
             QMessageBox.information(self, "Lichii Direct available",
                                     "Skip installation. Enable Direct in Lichii Controls → Advanced and restart Lichii.")
         else:
@@ -266,7 +278,7 @@ class SetupWizard(QDialog):
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
             QMessageBox.warning(self, "Lichii installation failed", str(exc))
             return
-        self.direct.setChecked(True)
+        self.direct.setCurrentIndex(1)
         QMessageBox.information(
             self, "Lichii Direct installed",
             f"Open {executable}. Enable JoyCon2Link Direct in Controls → Advanced, then restart Lichii.",
@@ -283,16 +295,24 @@ class SetupWizard(QDialog):
         self.accept()
 
     def _skip(self) -> None:
+        if self._page == 3:
+            self._save_preferences()
         self.hub.cfg.setup_complete = True
         save_config(self.hub.cfg.config_path or bundle_root() / "joycon2link.toml", self.hub.cfg)
         self.accept()
+
+    def _save_preferences(self) -> None:
+        cfg = self.hub.cfg
+        cfg.lichii_direct = bool(self.direct.currentData())
+        cfg.ask_output_mode = not self.remember_mode.isChecked()
+        cfg.automatic_updates = not self.mute_updates.isChecked()
 
     def _save(self, *, complete: bool) -> None:
         cfg = self.hub.cfg
         cfg.backend = self._selected()
         if cfg.backend == "bumble":
             cfg.dongle_select = str(self.adapter.currentData())
-        cfg.lichii_direct = self.direct.isChecked()
+        self._save_preferences()
         cfg.setup_complete = complete
         if cfg.backend == "hid":
             cfg.hid_enable = True

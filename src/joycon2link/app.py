@@ -272,6 +272,7 @@ def run(argv: list[str] | None = None) -> int:
             start_worker=start_worker,
             start_minimized="--minimized" in argv,
             skip_setup="--skip-setup" in argv or "--console" in argv,
+            force_direct="--lichii-direct" in argv,
         )
     except Exception as exc:
         log.exception("window failed")

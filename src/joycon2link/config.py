@@ -144,6 +144,8 @@ class AppConfig:
     # bumble = dedicated dongle, winrt = Windows Bluetooth, hid = pads only.
     backend: str = "auto"
     lichii_direct: bool = False
+    ask_output_mode: bool = True
+    automatic_updates: bool = True
     setup_complete: bool = False
     mouse_sensitivity: float = 1.0
     mouse_acceleration: float = 1.0
@@ -317,6 +319,8 @@ def load_config(path: Path | None = None) -> AppConfig:
     cfg.lichii_direct = bool(radio.get("lichii_direct", cfg.lichii_direct))
     setup = data.get("setup", {})
     cfg.setup_complete = bool(setup.get("complete", cfg.setup_complete))
+    cfg.ask_output_mode = bool(setup.get("ask_output_mode", True))
+    cfg.automatic_updates = bool(setup.get("automatic_updates", True))
     mouse = data.get("mouse", {})
     cfg.mouse_sensitivity = float(mouse.get("sensitivity", cfg.mouse_sensitivity))
     cfg.mouse_acceleration = float(mouse.get("acceleration", cfg.mouse_acceleration))
@@ -525,6 +529,8 @@ lichii_direct = {_toml_bool(cfg.lichii_direct)}
 
 [setup]
 complete = {_toml_bool(cfg.setup_complete)}
+ask_output_mode = {_toml_bool(cfg.ask_output_mode)}
+automatic_updates = {_toml_bool(cfg.automatic_updates)}
 
 [mouse]
 sensitivity = {cfg.mouse_sensitivity}
