@@ -85,7 +85,7 @@ class SetupWizard(QDialog):
             ("bumble", "Dedicated USB Bluetooth adapter",
              "Lower-latency option for compatible adapters. Requires WinUSB.",
              bool(adapters) or self._choice == "bumble"),
-            ("hid", "Windows gamepads only", "For standard controllers without Joy-Con 2 BLE.", True),
+            ("hid", "USB grip and gamepads", "Use wired Joy-Con 2 input without Bluetooth scanning.", True),
         ):
             if sys.platform == "linux":
                 if key == "winrt":
@@ -93,7 +93,7 @@ class SetupWizard(QDialog):
                 label, detail = {
                     "auto": ("System Bluetooth (BlueZ)", "Recommended for Steam Deck. Linux controls timing."),
                     "bumble": ("Dedicated USB adapter", "Experimental. Use only a spare, accessible USB radio."),
-                    "hid": ("HID gamepads only", "No Joy-Con 2 Bluetooth scanning."),
+                    "hid": ("USB grip and gamepads", "No Joy-Con 2 Bluetooth scanning."),
                 }[key]
             button = QRadioButton(f"{label}\n{detail}")
             button.setObjectName("connectionOption")
@@ -205,7 +205,7 @@ class SetupWizard(QDialog):
         self.download_direct.setVisible(self._page == 3)
         self.install_lichii.setVisible(self._page == 3)
         if sys.platform == "linux":
-            for widget in (self.install_lichii, self.download_direct, self.check_lichii,
+            for widget in (self.install_lichii, self.check_lichii,
                            self.bluetooth_settings, self.driver_setup):
                 widget.hide()
         self.back.setEnabled(self._page > 0)
@@ -290,7 +290,10 @@ class SetupWizard(QDialog):
             QMessageBox.warning(self, "Zadig could not start", str(exc) + "\nUse the official Akeo download.")
 
     def _download_direct(self):
-        from .companion import CompanionDialog
+        if sys.platform == "linux":
+            from .linux_direct import CompanionDialog
+        else:
+            from .companion import CompanionDialog
         dialog = CompanionDialog(self)
         dialog.exec()
         if dialog.completed:
@@ -391,7 +394,7 @@ def _guide(choice: str) -> str:
         )
     if choice == "hid":
         return (
-            "No Zadig and no Joy-Con 2 radio. Pair each pad in Windows Settings, then "
+            "Connect the grip with a USB data cable. Bluetooth scanning stays off. For other pads, "
             "start this program. DualShock 4, Pro controllers, and similar pads show up "
             "as their own Xbox pad.\n\n"
             "Optional: HidHide can hide the physical pad so a game does not see it twice. "

@@ -122,7 +122,7 @@ async def run_bluez(cfg, hub, stop):
         if stop.is_set() or address in sessions or loop.time() < next_try.get(address, 0):
             return
         model, sync = identify(address, ad.manufacturer_data, cfg)
-        if model is None or hub.link_paused(address):
+        if model is None or hub.usb_active(model) or hub.link_paused(address):
             return
         if not hub.idle_reconnect_allowed(address, sync=sync, advertisement=True):
             return

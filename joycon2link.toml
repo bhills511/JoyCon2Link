@@ -80,6 +80,7 @@ passthrough = false
 
 [hid]
 enable = true
+usb_grip = true
 hidhide = false
 # Extra physical pads only, as "vid:pid". 045e and ViGEm paths are never opened.
 allow = []

@@ -26,7 +26,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           PYTHONPATH: src
         run: |
-          if test -e tests/test_linux.py; then python -m pytest tests/test_linux.py; fi
+          if test -e tests/test_linux.py; then python -m pytest tests/test_linux.py tests/test_linux_direct.py tests/test_grip_usb.py; fi
           python -m joycon2link --help
           bash -n package/linux/remove-direct.sh
           python package/linux/entry.py --linux-check

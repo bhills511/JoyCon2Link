@@ -19,6 +19,9 @@ def check():
     hub = Hub(AppConfig())
     win = MainWindow(hub, threading.Event())
     assert not win.grab().isNull()
+    assert not win.windowIcon().pixmap(32,32).isNull()
+    from joycon2link.ui.linux_direct import CompanionDialog
+    assert not CompanionDialog(win).grab().isNull()
     wizard = SetupWizard(hub)
     wizard._page = 3
     wizard._show()

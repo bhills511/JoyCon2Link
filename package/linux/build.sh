@@ -15,7 +15,7 @@ cp patches/*.patch out/
 cp package/linux/remove-direct.sh out/
 dist/JoyCon2Link/JoyCon2Link --linux-check
 dist/JoyCon2Link/JoyCon2Link --help
-tar -C dist -czf out/JoyCon2Link-0.2.4-linux-x86_64.tar.gz JoyCon2Link
+tar -C dist -czf out/JoyCon2Link-0.2.5-preview1-linux-x86_64.tar.gz JoyCon2Link
 mkdir -p root/{opt,usr/bin,usr/share/applications}
 cp -a dist/JoyCon2Link root/opt/
 ln -s /opt/JoyCon2Link/JoyCon2Link root/usr/bin/joycon2link
@@ -24,7 +24,7 @@ cat > root/usr/share/applications/joycon2link.desktop <<'EOF'
 Type=Application
 Name=JoyCon2Link Linux Preview
 Exec=/opt/JoyCon2Link/JoyCon2Link
-Icon=input-gaming
+Icon=/opt/JoyCon2Link/_internal/joycon2link/ui/joycon2link.svg
 Terminal=false
 Categories=Game;Utility;
 EOF
@@ -32,18 +32,18 @@ mkdir -p deb/DEBIAN
 cp -a root/. deb/
 cat > deb/DEBIAN/control <<'EOF'
 Package: joycon2link
-Version: 0.2.4~preview2
+Version: 0.2.5~preview1
 Architecture: amd64
 Maintainer: JoyCon2Link contributors
 Depends: libc6 (>= 2.35), libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-shape0, libxcb-icccm4, libxcb-keysyms1, libx11-xcb1, fontconfig, libusb-1.0-0, libdbus-1-3, bluez
 Description: Joy-Con 2 input and motion bridge for Linux (preview)
 EOF
-dpkg-deb --root-owner-group --build deb out/joycon2link_0.2.4~preview1_amd64.deb
+dpkg-deb --root-owner-group --build deb out/joycon2link_0.2.5~preview1_amd64.deb
 mkdir -p rpm/{RPMS,BUILD,BUILDROOT,SPECS,SOURCES,SRPMS}
 cat > rpm/SPECS/joycon2link.spec <<'EOF'
 Name: joycon2link
-Version: 0.2.4
-Release: 0.preview2
+Version: 0.2.5
+Release: 0.preview1
 Summary: Joy-Con 2 input and motion bridge
 License: MIT
 AutoReqProv: no

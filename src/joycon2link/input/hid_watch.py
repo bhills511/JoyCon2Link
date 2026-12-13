@@ -106,6 +106,8 @@ class HidWatcher:
         self._write = write
         present: dict[str, HidDevice] = {}
         for device in found:
+            if device.vendor == 0x057E and device.product in (0x2066, 0x2067):
+                continue  # GripWatcher owns USB Joy-Con 2, never send Switch 1 setup
             allowed, reason = admit_hid(
                 device.vendor,
                 device.product,
@@ -167,9 +169,6 @@ class HidWatcher:
         if device.ident in self._skip_noted:
             return
         self._skip_noted.add(device.ident)
-        if device.ident.lower().startswith(("057e:2066:", "057e:2067:")):
-            self.hub.set_banner("USB Joy-Con detected. Steam Input may control the desktop. "
-                                "For wireless play, charge from a wall adapter or use a charge-only cable.")
         log.warning("HID skipped %s (%s): %s", device.ident, device.path, reason)
         self.hub.note(f"HID skipped {device.ident}: {reason}")
 
@@ -390,6 +389,8 @@ class HidWatcher:
             )
         present: dict[str, HidDevice] = {}
         for device in found:
+            if device.vendor == 0x057E and device.product in (0x2066, 0x2067):
+                continue  # GripWatcher owns USB Joy-Con 2, never send Switch 1 setup
             allowed, reason = admit_hid(
                 device.vendor,
                 device.product,

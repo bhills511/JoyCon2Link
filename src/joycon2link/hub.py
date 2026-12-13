@@ -458,6 +458,7 @@ class Hub:
         supervision_ms: float | None,
         dle_tx_octets: int | None,
         mtu: int | None,
+        source: str = "ble",
     ) -> None:
         with self._lock:
             live = self.controllers.get(address)
@@ -477,14 +478,26 @@ class Hub:
             live.idle_sleeping = False
             live.last_activity = None
             live.connected = True
+            live.source = source
             live.interval_ms = interval_ms
             live.latency = latency
             live.supervision_ms = supervision_ms
             live.dle_tx_octets = dle_tx_octets
             live.mtu = mtu
             live.detail = "connected"
+            if source == "usb":
+                for other in list(self.controllers.values()):
+                    if (other.connected and other.model is model and other.source in {"ble", "winrt"}
+                            and other.grip_report_state is True):
+                        self.release_link(other.address)
+                        self.detach(other.address, "Switched to USB")
         self.note(f"{model.label} {address} link {interval_ms} ms")
         self.refresh_leds()
+
+    def usb_active(self, model: Model) -> bool:
+        with self._lock:
+            live = self.controllers.get("USB-" + model.value)
+            return bool(live and live.connected and live.source == "usb")
 
     def addresses_for_slot(self, slot: int) -> list[str]:
         with self._lock:
@@ -728,6 +741,10 @@ class Hub:
             live.raw_gyro_dps = live.wire_accel = None
             live.mouse_held.clear()
             live.detail = reason
+            if live.source == "usb":
+                self.controllers.pop(address, None)
+                for cache in (self._cadence, self._cadence_seen, self._cadence_last, self._solo_hold):
+                    cache.pop(address, None)
         self.note(f"{address} disconnected ({reason})")
         self._publish(time.monotonic())
 
@@ -747,6 +764,10 @@ class Hub:
                 # In both wireless captures these two status bits cleared
                 # when the controller was seated in the charging grip.
                 seated = (data[7] & 0xC0) == 0
+                if seated and live.source in {"ble", "winrt"} and self.usb_active(live.model):
+                    self.release_link(address)
+                    self.detach(address, "Switched to USB")
+                    return
                 if seated != live.grip_report_state:
                     live.grip_report_state = seated
                     if seated:
@@ -1648,6 +1669,8 @@ class Hub:
                     {
                         "model": live.model.value,
                         "label": self._friendly(live),
+                        "grip_connection": ("USB grip" if live.source == "usb" else
+                                            "Wireless grip" if live.grip_report_state else ""),
                         "address": live.address,
                         "connected": live.connected,
                         "pc_link": live.source in {"ble", "winrt"},
