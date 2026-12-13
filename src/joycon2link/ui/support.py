@@ -1,4 +1,5 @@
 """Short in-app instructions and user-reviewed public issue drafts."""
+import sys
 from urllib.parse import urlencode, quote
 
 from PySide6.QtCore import QUrl, Qt
@@ -55,6 +56,15 @@ class HelpPage(Page):
     def __init__(self, setup):
         super().__init__("Quick help", "Start with Auto. You can change connections later.")
         quick = self.card("Connect and play")
+        if sys.platform == "linux":
+            quick.addWidget(label("Use system Bluetooth (BlueZ) and hold SYNC on each Joy-Con. If a regular button does not wake it, try SYNC again."))
+            button = QPushButton("Connection setup")
+            button.clicked.connect(setup)
+            quick.addWidget(button)
+            self.card("Virtual gamepad").addWidget(label("Check /dev/uinput access. Use DSU for motion. A dedicated spare radio is optional. Linux timing has not been hardware verified."))
+            self.card("Lichii Direct").addWidget(label("Use the matching patched Linux build. Enable Direct in both programs and restart. The Windows ZIP is incompatible."))
+            self.stack.addStretch()
+            return
         quick.addWidget(label("1. Open Connection setup and choose Auto or Windows Bluetooth.\n"
                               "2. Hold SYNC until the lights move. Check each controller card for input.\n"
                               "3. Next time, press a normal button to wake each paired Joy-Con."))
@@ -129,8 +139,8 @@ class ReportingPage(Page):
         bug = self.kind.currentIndex() == 0
         self.summary.setPlaceholderText("What went wrong?" if bug else "Optional test summary")
         self.details.setPlaceholderText(
-            "Steps, expected result and what happened. Include your Windows version." if bug else
-            "Windows version, driver, number of controllers, timing and wake results.")
+            "Steps, expected result and what happened. Include your OS version." if bug else
+            "OS version, driver, number of controllers, timing and wake results.")
         self.status.clear()
         self.blank_issue.hide()
 

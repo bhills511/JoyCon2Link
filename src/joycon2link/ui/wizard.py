@@ -7,6 +7,7 @@ drivers by itself.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 import subprocess
 import zipfile
@@ -86,6 +87,14 @@ class SetupWizard(QDialog):
              bool(adapters) or self._choice == "bumble"),
             ("hid", "Windows gamepads only", "For standard controllers without Joy-Con 2 BLE.", True),
         ):
+            if sys.platform == "linux":
+                if key == "winrt":
+                    continue
+                label, detail = {
+                    "auto": ("System Bluetooth (BlueZ)", "Recommended for Steam Deck. Linux controls timing."),
+                    "bumble": ("Dedicated USB adapter", "Experimental. Use only a spare, accessible USB radio."),
+                    "hid": ("HID gamepads only", "No Joy-Con 2 Bluetooth scanning."),
+                }[key]
             button = QRadioButton(f"{label}\n{detail}")
             button.setObjectName("connectionOption")
             button.setProperty("backend", key)
@@ -167,6 +176,9 @@ class SetupWizard(QDialog):
         self.adapter.setVisible(dedicated)
         self.speed.setVisible(dedicated)
         self.notice.setVisible(dedicated)
+        if sys.platform == "linux":
+            self.notice.setText("Requires libusb access and a free USB Bluetooth interface. 7.5 ms is unverified on Linux.")
+            return
         self.notice.setText("WinUSB replaces Windows Bluetooth on this adapter. Use a spare."
                             if self.adapter.currentData() == TESTED_ID else
                             "Only UB500 (2357:0604) is confirmed at 7.5 ms. Use a spare adapter for WinUSB.")
@@ -192,11 +204,24 @@ class SetupWizard(QDialog):
         self.check_lichii.setVisible(self._page == 3)
         self.download_direct.setVisible(self._page == 3)
         self.install_lichii.setVisible(self._page == 3)
+        if sys.platform == "linux":
+            for widget in (self.install_lichii, self.download_direct, self.check_lichii,
+                           self.bluetooth_settings, self.driver_setup):
+                widget.hide()
         self.back.setEnabled(self._page > 0)
         self.next.setText("Finish" if self._page == len(pages) - 1 else "Next")
 
     def _pages(self) -> list[tuple[str, str, bool]]:
         choice = self._selected()
+        if sys.platform == "linux":
+            return [
+                ("Linux preview", "Start with system Bluetooth. No Windows drivers are required.", False),
+                ("Connection", "Select a connection. Use BlueZ for built-in Bluetooth.", True),
+                ("Pair controllers", "Turn Bluetooth on. Hold each Joy-Con's SYNC button until the lights move. "
+                 "If a normal wake fails, use SYNC again. Dedicated adapter timing is experimental.", False),
+                ("Choose output", "Enable Direct only with a patched Linux Lichii build. Otherwise use a Linux virtual "
+                 "pad and DSU motion. Virtual gamepads require access to /dev/uinput. Restart after changing connection settings.", False),
+            ]
         guide = _guide(choice)
         if choice == "bumble":
             guide = self.adapter.currentText() + "\n\n" + guide

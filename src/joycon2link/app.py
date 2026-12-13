@@ -133,6 +133,17 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     watcher.start()
 
     async def radio() -> None:
+        if sys.platform == "linux":
+            if cfg.backend == "bumble":
+                from joycon2link.ble.radio import run_radio
+                await run_radio(cfg, hub, stop)
+            elif cfg.backend == "hid":
+                hub.set_dongle("HID only")
+                await stop.wait()
+            else:
+                from joycon2link.ble.bluez import run_bluez
+                await run_bluez(cfg, hub, stop)
+            return
         if cfg.backend in {"auto", "bumble"}:
             from joycon2link.ble.radio import run_radio
 
@@ -222,7 +233,18 @@ def run(argv: list[str] | None = None) -> int:
         del argv[index : index + 2]
     from pathlib import Path
 
+    if sys.platform == "linux" and not config_path:
+        config_path = bundle_root() / "joycon2link.toml"
     cfg = load_config(Path(config_path) if config_path else None)
+    if sys.platform == "linux":
+        cfg.config_path = Path(config_path)
+        if cfg.backend == "winrt":
+            cfg.backend = "auto"
+        cfg.start_minimized = False
+        cfg.close_to_tray = cfg.minimize_to_tray = False
+        import os
+        if not os.access("/dev/uinput", os.W_OK):
+            print("Virtual pads require write access to /dev/uinput. Direct and DSU remain available.")
 
     # Arm the fault log before anything heavy is imported. A native crash in the
     # BLE/USB layer otherwise kills the process with the text log stopping
@@ -254,6 +276,14 @@ def run(argv: list[str] | None = None) -> int:
         print(format_usb_listing())
         return 0
 
+    if sys.platform == "linux":
+        import fcntl
+        instance_lock = (bundle_root() / "instance.lock").open("a")
+        try:
+            fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("JoyCon2Link is already running.")
+            return 1
     if sys.platform == "win32":
         import ctypes
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)

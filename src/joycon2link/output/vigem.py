@@ -78,6 +78,10 @@ class VirtualPads:
         self.clock = time.monotonic
         if factory is not None:
             return
+        if sys.platform == "linux" and kind != "none":
+            from joycon2link.output.linux_pad import LinuxPad
+            self._factory = lambda label: [("uinput", LinuxPad())]
+            return
         if kind == "none" or sys.platform != "win32":
             if kind != "none" and sys.platform != "win32":
                 log.warning("ViGEm is Windows-only; virtual pad %s not created", kind)
@@ -200,6 +204,9 @@ class VirtualPads:
             log.info("virtual pad vibration unavailable: %s", exc)
 
     def _write(self, name: str, pad, state: PadState) -> None:
+        if name == "uinput":
+            pad.write(state)
+            return
         pressed = state.pressed_names()
         for button, code in self._buttons.get(name, {}).items():
             if button in pressed:

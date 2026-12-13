@@ -435,7 +435,7 @@ class ControllerCard(QFrame):
             lifted = " lifted" if mouse[2] else ""
             self.raw_label.setText(self.raw_label.text() + f"\nMouse  {mouse[0]:+d},{mouse[1]:+d}{lifted}")
         hid = info.get("source") == "hid"
-        self.hid_wrap.setVisible(hid)
+        self.hid_wrap.setVisible(hid and sys.platform == "win32")
         if hid:
             from joycon2link.input.hidhide import hidhide_status
 
@@ -731,7 +731,8 @@ class SettingsPage(QWidget):
         self.mouse_policy.setCurrentIndex(self.mouse_policy.findData(cfg.mouse_policy))
         self.mouse_target = QComboBox()
         self.mouse_target.addItem("Game", "game")
-        self.mouse_target.addItem("Windows cursor", "cursor")
+        if sys.platform == "win32":
+            self.mouse_target.addItem("Windows cursor", "cursor")
         self.mouse_target.setCurrentIndex(self.mouse_target.findData(cfg.mouse_target))
         mouse.addRow("Mode", self.mouse_policy)
         mouse.addRow("Target", self.mouse_target)
@@ -917,6 +918,8 @@ class SettingsPage(QWidget):
         flags = QVBoxLayout()
         for box in (self.close_tray, self.min_tray, self.start_min, self.start_win, self.show_console):
             flags.addWidget(box)
+            if sys.platform == "linux" and box in (self.start_win, self.show_console):
+                box.hide()
         form.addRow("Tray", _wrap(flags))
 
         buttons = QDialogButtonBox(
@@ -1063,7 +1066,7 @@ class MainWindow(QMainWindow):
         self.stop_event = stop_event
         self._quitting = False
         self._cards: dict[str, ControllerCard] = {}
-        self.setWindowTitle(f"JoyCon2Link {__version__}")
+        self.setWindowTitle(f"JoyCon2Link {__version__}" + (" | Linux preview" if sys.platform == "linux" else ""))
         self.setWindowIcon(_app_icon())
         self.resize(1100, 720)
         self.setMinimumSize(900, 600)
@@ -1619,6 +1622,12 @@ class EmulatorHelp(QDialog):
         buttons.accepted.connect(self.accept)
         layout = QVBoxLayout(self)
         layout.addWidget(text)
+        if sys.platform == "linux":
+            text.setText("Linux preview • Use the Linux Direct source patch matching your Lichii revision. "
+                         "Enable Direct in both applications, restart Lichii and select the Direct device. "
+                         "For unpatched builds select the Linux virtual controller and configure DSU motion at " + host + ".")
+            for control in (direct_setup, self.lichii_path, browse, apply):
+                control.hide()
         layout.insertWidget(0, direct_setup)
         layout.addWidget(_row(self.lichii_path, browse))
         layout.addWidget(apply)
@@ -1697,6 +1706,10 @@ def run_gui(hub: Hub, stop_event, *, start_worker=None, start_minimized: bool = 
     app.setWindowIcon(_app_icon())
     app.setStyleSheet(STYLESHEET)
     window = MainWindow(hub, stop_event)
+    if sys.platform == "linux":
+        import os
+        if not os.access("/dev/uinput", os.W_OK):
+            hub.set_banner("Virtual gamepad unavailable. Check /dev/uinput access. Direct and DSU can still work.")
     needs_setup = not skip_setup and not hub.cfg.setup_complete
     if needs_setup:
         hub.set_banner("Open Connection setup to choose a Bluetooth connection or enable Lichii Direct.")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -16,6 +17,10 @@ def bundle_root() -> Path:
     firmware without rebuilding.
     """
 
+    if sys.platform == "linux":
+        root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "joycon2link"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return root
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[2]
@@ -25,7 +30,7 @@ def resource_root() -> Path:
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         return Path(meipass)
-    return bundle_root()
+    return Path(__file__).resolve().parents[2] if sys.platform == "linux" else bundle_root()
 
 
 def firmware_dir() -> Path | None:

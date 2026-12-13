@@ -17,7 +17,7 @@ jobs:
       - name: Native libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libusb-1.0-0 libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-render-util0 libdbus-1-3 rpm
+          sudo apt-get install -y cpio libusb-1.0-0 libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-render-util0 libdbus-1-3 rpm
       - name: Dependencies
         run: python -m pip install ".[gui,dev]" "bleak>=1,<3" "evdev>=1.7,<2" hidapi pyinstaller
       - name: Linux tests
@@ -27,6 +27,7 @@ jobs:
         run: |
           if test -e tests/test_linux.py; then python -m pytest tests/test_linux.py; fi
           python -m joycon2link --help
+          python package/linux/entry.py --linux-check
       - name: Package
         if: hashFiles('package/linux/build.sh') != ''
         run: bash package/linux/build.sh

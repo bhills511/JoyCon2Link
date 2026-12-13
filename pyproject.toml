@@ -12,6 +12,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+linux = ["bleak>=1,<3", "evdev>=1.7,<2", "hidapi>=0.14", "PySide6>=6.6"]
 win = [
   "vgamepad>=0.1.0,<0.3",
   "PySide6>=6.6",
