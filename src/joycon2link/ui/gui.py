@@ -905,7 +905,8 @@ class SettingsPage(QWidget):
         self.hotkey.setPlaceholderText("off — example ctrl+alt+j")
         short.addRow("Layout hotkey", self.hotkey)
         flags = QVBoxLayout()
-        for box in (self.usb_grip, self.close_tray, self.min_tray, self.start_min, self.start_win, self.show_console):
+        form.addRow("USB grip", self.usb_grip)
+        for box in (self.close_tray, self.min_tray, self.start_min, self.start_win, self.show_console):
             flags.addWidget(box)
         form.addRow("Tray", _wrap(flags))
 
