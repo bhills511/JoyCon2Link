@@ -1,0 +1,50 @@
+name: Test Linux packages
+on:
+  push:
+    branches: [preview/linux-0.2.4]
+    paths: ['.github/workflows/distro-check.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  distro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: ['archlinux:base', 'debian:bookworm', 'fedora:latest']
+    container: ${{ matrix.distro }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: JoyCon2Link-Linux-x86_64
+          path: out
+          github-token: ${{ github.token }}
+          run-id: 49169121161
+      - name: Install and check native preview
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS
+          source /etc/os-release
+          case "$ID" in
+            arch)
+              pacman -Syu --noconfirm --needed bluez libusb libglvnd libxkbcommon-x11 xcb-util-cursor libxrender libxi fontconfig dbus libxext libsm libx11 libxrandr libxfixes libxcomposite libxcursor libxdamage libxtst tar gzip
+              tar xzf JoyCon2Link-*.tar.gz
+              ./JoyCon2Link/JoyCon2Link --linux-check
+              ;;
+            debian)
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y ./*.deb
+              joycon2link --linux-check
+              ;;
+            fedora)
+              dnf -y install ./*.rpm
+              joycon2link --linux-check
+              ;;
+          esac

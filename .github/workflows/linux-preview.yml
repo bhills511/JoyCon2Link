@@ -2,6 +2,7 @@ name: Linux preview
 on:
   push:
     branches: [preview/linux-0.2.4]
+    paths-ignore: ['.github/workflows/distro-check.yml', '.github/workflows/linux-preview.yml', '.github/workflows/lichii-linux.yml', 'patches/*.patch']
   workflow_dispatch:
 permissions:
   contents: read
