@@ -26,6 +26,7 @@ jobs:
         run: |
           git -C upstream apply --check ../patches/Lichii-JoyCon2Link-Direct-4247156.patch
           git -C upstream apply ../patches/Lichii-JoyCon2Link-Direct-4247156.patch
+          git -C upstream apply --reverse --check ../patches/Lichii-JoyCon2Link-Direct-4247156.patch
           g++-13 -std=c++20 -pthread -Iupstream/src tests/optical_replay.cpp -o replay
           ./replay
       - name: Install native dependencies
@@ -56,8 +57,19 @@ jobs:
           changed=set(subprocess.check_output(['git','diff','--name-only'], text=True).splitlines())
           changed.add('src/input_common/drivers/joycon2link.cpp')
           sources={str(pathlib.Path(f).resolve()) for f in changed if f.endswith('.cpp')}
-          targets=[shlex.split(c['command'])[shlex.split(c['command']).index('-o')+1] for c in json.load(open('build/compile_commands.json')) if c['file'] in sources]
-          print(targets, flush=True)
-          assert len(targets)>=len(sources), sources
-          subprocess.run(['ninja','-C','build','-j3',*targets],check=True)
+          import os, concurrent.futures
+          root=pathlib.Path('build').resolve()
+          generated=root/'direct_ui'
+          generated.mkdir()
+          for ui in pathlib.Path('src').rglob('*.ui'):
+              subprocess.run([os.environ['QT_ROOT_DIR']+'/libexec/uic',str(ui),'-o',str(generated/('ui_'+ui.stem+'.h'))],check=True)
+          commands=[c for c in json.load(open('build/compile_commands.json')) if c['file'] in sources]
+          assert {c['file'] for c in commands}==sources, sources
+          def build(c):
+              args=shlex.split(c['command'])
+              args=[a for i,a in enumerate(args) if not (a=='-include' and 'cmake_pch' in args[i+1]) and 'cmake_pch' not in a and not a.startswith('-flto')]
+              print(c['file'],flush=True)
+              subprocess.run([*args,'-O0','-I'+str(generated)],cwd=c['directory'],check=True)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              list(pool.map(build, commands))
           PY
