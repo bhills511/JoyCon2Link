@@ -14,7 +14,7 @@ def managed_root():
     return data / "joycon2link" / "direct"
 
 
-def install(root, source):
+def install(root, source, *, expected=""):
     if source.name != NAME or source.is_symlink() or not source.is_file():
         raise ValueError(f"Select {NAME} from the extracted GitHub package.")
     sums = source.with_name("SHA256SUMS").read_text(encoding="utf8")
@@ -22,6 +22,8 @@ def install(root, source):
                if len(line.split()) == 2 and line.split()[1] == NAME]
     if len(matches) != 1:
         raise ValueError("Missing or ambiguous SHA256SUMS entry.")
+    if expected and expected != matches[0]:
+        raise ValueError("This AppImage does not match the pinned preview build.")
     target = root / NAME
     root.mkdir(parents=True, exist_ok=True)
     if target.exists() or target.is_symlink():

@@ -15,7 +15,14 @@ cp patches/*.patch out/
 cp package/linux/remove-direct.sh out/
 dist/JoyCon2Link/JoyCon2Link --linux-check
 dist/JoyCon2Link/JoyCon2Link --help
+if test -d companion/upstream; then
+  mkdir dist/JoyCon2Link/Direct
+  cp companion/upstream/*.AppImage companion/upstream/SHA256SUMS dist/JoyCon2Link/Direct/
+  mkdir out/Direct-source
+  cp companion/upstream/*source.tar.gz companion/upstream/LICENSE.txt patches/*4247156.patch out/Direct-source/
+fi
 tar -C dist -czf out/JoyCon2Link-0.2.5-preview1-linux-x86_64.tar.gz JoyCon2Link
+if test -d dist/JoyCon2Link/Direct; then mv dist/JoyCon2Link/Direct dist/companion-files; fi
 mkdir -p root/{opt,usr/bin,usr/share/applications}
 cp -a dist/JoyCon2Link root/opt/
 ln -s /opt/JoyCon2Link/JoyCon2Link root/usr/bin/joycon2link

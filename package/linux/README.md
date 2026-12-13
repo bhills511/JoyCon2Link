@@ -1,6 +1,6 @@
 # JoyCon2Link 0.2.5 Linux preview • x86-64
 
-This build is experimental. Hardware timing, Bluetooth wake, grip feedback and Steam Input need testing. It does not include a Linux Lichii executable.
+This build is experimental. Hardware timing, Bluetooth wake, grip feedback and Steam Input need testing. The portable archive includes the optional Lichii Direct AppImage.
 
 ## Steam Deck and Arch
 
@@ -12,7 +12,7 @@ On a recent x86-64 distribution use the .deb on Debian/Ubuntu or the .rpm on Fed
 
 ## Lichii Direct installation
 
-The separate Linux companion build targets glibc 2.39 or newer. Get the Lichii Direct artifact using the GitHub button in Emulator setup, extract the ZIP and choose its upstream AppImage from Install from AppImage. Keep SHA256SUMS beside it. You can also use the portable archive if AppImage support is unavailable. The Remove Direct button backs up the managed AppImage only. No game files are included.
+The separate Linux companion build targets glibc 2.39 or newer. In the portable package, choose Emulator setup and Install included Lichii Direct. For DEB and RPM, get the Lichii Direct artifact using the GitHub button in Emulator setup, extract the ZIP and choose its upstream AppImage from Install from AppImage. Keep SHA256SUMS beside it. You can also use the portable archive if AppImage support is unavailable. The Remove Direct button backs up the managed AppImage only. No game files are included.
 
 ## USB charging grip
 

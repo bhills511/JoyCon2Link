@@ -25,7 +25,11 @@ def check():
     wizard = SetupWizard(hub)
     wizard._page = 3
     wizard._show()
-    assert wizard.download_direct.isHidden()
+    assert not wizard.download_direct.isHidden()
+    assert wizard.install_lichii.isHidden()
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(0, lambda: app.activeModalWidget().reject())
+    wizard._download_direct()
     assert firmware_dir()
     assert (3, 16, -1) in list(events(PadState(left=True)))
     print("Linux UI, BLE imports, pad events and firmware OK")
