@@ -1,0 +1,63 @@
+name: Lichii Direct Linux compatibility
+on:
+  push:
+    branches: [preview/linux-0.2.4]
+    paths: ['patches/**', '.github/workflows/lichii-linux.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  receiver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check upstream release and nightly
+        run: |
+          curl -fsSL https://api.github.com/repos/zortos293/Lichii/releases/latest | jq -r '.tag_name, .published_at' || true
+          git ls-remote https://github.com/zortos293/Lichii.git refs/heads/nx2 refs/tags/nightly
+      - uses: actions/checkout@v4
+        with:
+          repository: zortos293/Lichii
+          ref: 4247156db593be55d982d2fe989cdbe1eaefa2b6
+          path: upstream
+          persist-credentials: false
+      - name: Apply patch and run optical regression
+        run: |
+          git -C upstream apply --check ../patches/Lichii-JoyCon2Link-Direct-4247156.patch
+          git -C upstream apply ../patches/Lichii-JoyCon2Link-Direct-4247156.patch
+          g++-13 -std=c++20 -pthread -Iupstream/src tests/optical_replay.cpp -o replay
+          ./replay
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            autoconf gcc-13 g++-13 git glslang-tools libglu1-mesa-dev libegl-dev \
+            libdbus-1-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev \
+            libpulse-dev libtool libudev-dev libxkbcommon-x11-0 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            mesa-common-dev mold nasm ninja-build \
+            libavfilter-dev libavcodec-dev libswscale-dev pkg-config zlib1g-dev \
+            libva-dev libvdpau-dev spirv-tools spirv-headers libusb-1.0-0-dev \
+            libopus-dev libasound2-dev ccache mesa-vulkan-drivers \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          version: '6.8.3'
+          modules: qtimageformats
+          arch: linux_gcc_64
+      - name: Compile changed receiver and settings objects
+        working-directory: upstream
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DENABLE_QT=ON -DLICHII_USE_BUNDLED_QT=OFF "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR" -DLICHII_USE_BUNDLED_SDL3=ON -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON -DUSE_DISCORD_PRESENCE=OFF -DUSE_FASTER_LINKER=ON -DLICHII_ROOM=OFF -DLICHII_ROOM_STANDALONE=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          python3 - <<'PY'
+          import json, subprocess, pathlib, shlex
+          changed=set(subprocess.check_output(['git','diff','--name-only'], text=True).splitlines())
+          changed.add('src/input_common/drivers/joycon2link.cpp')
+          sources={str(pathlib.Path(f).resolve()) for f in changed if f.endswith('.cpp')}
+          targets=[shlex.split(c['command'])[shlex.split(c['command']).index('-o')+1] for c in json.load(open('build/compile_commands.json')) if c['file'] in sources]
+          print(targets, flush=True)
+          assert len(targets)>=len(sources), sources
+          subprocess.run(['ninja','-C','build','-j3',*targets],check=True)
+          PY
