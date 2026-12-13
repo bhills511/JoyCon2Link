@@ -1592,6 +1592,9 @@ class EmulatorHelp(QDialog):
         self.hub = hub
         self.settings = QSettings("JoyCon2Link", "JoyCon2Link")
         self.setWindowTitle("Emulator setup")
+        direct_setup = QPushButton("Install or update Lichii Direct…")
+        direct_setup.setObjectName("primary")
+        direct_setup.clicked.connect(self._direct_setup)
         self.resize(520, 360)
         cfg = hub.cfg
         host = f"{cfg.dsu_host}:{cfg.dsu_port}"
@@ -1616,9 +1619,16 @@ class EmulatorHelp(QDialog):
         buttons.accepted.connect(self.accept)
         layout = QVBoxLayout(self)
         layout.addWidget(text)
+        layout.insertWidget(0, direct_setup)
         layout.addWidget(_row(self.lichii_path, browse))
         layout.addWidget(apply)
         layout.addWidget(buttons)
+
+    def _direct_setup(self):
+        from .companion import CompanionDialog
+        dialog = CompanionDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _browse_lichii(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

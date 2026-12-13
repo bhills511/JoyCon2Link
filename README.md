@@ -17,7 +17,11 @@ After an extended idle period, the left controller sometimes lost its Bluetooth 
 3. Check that both controller cards respond to buttons and motion before opening a game. If a receiver starts but the controllers never report, open **Connection setup** and choose another available path. The app keeps the active adapter during normal play.
 4. For a compatible Lichii build, enable **JoyCon2Link Direct output** in the wizard and **JoyCon2Link Direct** under Lichii **Settings → Controls → Advanced**. Restart Lichii to start the receiver. In Lichii's Player 1 controls, use **Join Joy-Cons on P1** or **Split Joy-Cons across P1 and P2**. The default toggle is **Minus + left stick click** on the left Joy-Con. For Manual/DSU use **Emulator setup** instead.
 
-**Check existing Lichii** recognizes the Direct receiver in supported executables. If you need the companion build, use **Install Lichii Direct from ZIP** and choose a destination for a separate portable installation. Use a ZIP from a source you trust. Your existing installation and its user folder are kept separate.
+Open **Emulator setup → Install or update Lichii Direct** to download a verified Windows build. No compiler or source patch is required. The installer checks the latest GitHub release when you click the button. If the latest release has no compatible Direct asset, new installations can use the pinned 0.2.4 build.
+
+Each version lives under `%LOCALAPPDATA%\JoyCon2Link-Direct`. Direct versions use a separate data folder by default. You can select an existing Lichii user folder instead. This creates a directory junction, so both programs can change the same settings and saves. Back up shared data first and run only one copy at a time. Opening an older version rolls back the program, not your saves.
+
+Select **Open folder**, run `lichii.exe`, enable Direct in JC2L and in Lichii under **Controls → Advanced**, then restart Lichii. **Check existing Lichii** and **Install Lichii Direct from ZIP** remain available in the connection wizard. Use only trusted archives.
 
 For a dedicated adapter, **Set up dedicated adapter with Zadig** opens an Akeo-signed copy of Zadig you already have, or opens the official download page. In Zadig, select the dedicated adapter's Bluetooth interface and choose WinUSB. Windows-managed BLE needs no driver change.
 
@@ -228,7 +232,7 @@ JoyCon2Link's own code is licensed under MIT. See `LICENSE`. Bundled third-party
 Realtek firmware in `firmware/` is not MIT. Binary redistribution is allowed by `firmware/LICENCE.rtlwifi_firmware.txt` if the copyright notice and disclaimer travel with it. Those are copied in `NOTICE`. The files are `rtl8761bu_fw.bin`, `rtl8761bu_config.bin`, `rtl8821c_fw.bin`, and `rtl8821c_config.bin`. Do not reverse engineer them, and do not use Realtek's name to promote this program. If a copy is missing, `python scripts/download_firmware.py` fetches the same linux-firmware blobs.
 
 
-### JoyCon2Link 0.2.3 and Lichii Direct
+### JoyCon2Link 0.2.4 and Lichii Direct
 
 [One combined source patch](patches/Lichii-JoyCon2Link-Direct.patch) includes
 [PR #3421](https://github.com/zortos293/Lichii/pull/3421), synchronized mapping capture,
@@ -236,7 +240,7 @@ and the optical mouse changes. The installer includes this same file in
 `_internal/patches`. Start with a clean matching Lichii build 650 source tree.
 Run `git apply --check <patch-path>`, then `git apply <patch-path>` and rebuild.
 Do not stack older Direct or Motion Preview patches. To use a precompiled
-companion, choose the portable ZIP in Emulator setup.
+companion, choose **Install or update Lichii Direct** in Emulator setup.
 
 Settings opens inside the main window. Shortcuts has independent Manual and
 Direct choices. If both actions use SL + SR, Manual prioritizes the grip profile

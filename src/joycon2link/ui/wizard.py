@@ -135,6 +135,9 @@ class SetupWizard(QDialog):
         self.driver_setup.clicked.connect(self._driver_setup)
         self.check_lichii = QPushButton("Check existing Lichii")
         self.check_lichii.clicked.connect(self._check_lichii)
+        self.download_direct = QPushButton("Install or update Lichii Direct…")
+        self.download_direct.setObjectName("primary")
+        self.download_direct.clicked.connect(self._download_direct)
         self.install_lichii = QPushButton("Install Lichii Direct from ZIP")
         self.install_lichii.clicked.connect(self._install_lichii)
         root.addWidget(self.title)
@@ -142,7 +145,7 @@ class SetupWizard(QDialog):
         root.addWidget(self.choices)
         root.addWidget(self.bluetooth_settings)
         root.addWidget(self.direct)
-        for action in (self.driver_setup, self.check_lichii, self.install_lichii):
+        for action in (self.driver_setup, self.download_direct, self.check_lichii, self.install_lichii):
             root.addWidget(action)
         row = QHBoxLayout()
         self.back = QPushButton("Back")
@@ -187,6 +190,7 @@ class SetupWizard(QDialog):
         self.direct.setVisible(self._page == 3)
         self.driver_setup.setVisible(self._page == 2 and self._selected() in {"auto", "bumble"})
         self.check_lichii.setVisible(self._page == 3)
+        self.download_direct.setVisible(self._page == 3)
         self.install_lichii.setVisible(self._page == 3)
         self.back.setEnabled(self._page > 0)
         self.next.setText("Finish" if self._page == len(pages) - 1 else "Next")
@@ -259,6 +263,14 @@ class SetupWizard(QDialog):
                 raise OSError("Windows did not launch Zadig.")
         except (OSError, subprocess.SubprocessError) as exc:
             QMessageBox.warning(self, "Zadig could not start", str(exc) + "\nUse the official Akeo download.")
+
+    def _download_direct(self):
+        from .companion import CompanionDialog
+        dialog = CompanionDialog(self)
+        dialog.exec()
+        if dialog.completed:
+            self.direct.setChecked(True)
+        dialog.deleteLater()
 
     def _check_lichii(self) -> None:
         from joycon2link.setup.direct_install import supports_direct
