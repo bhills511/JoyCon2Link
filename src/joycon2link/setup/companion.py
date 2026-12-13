@@ -85,6 +85,27 @@ def installed(root):
                   key=lambda p: version_key(p.name), reverse=True)
 
 
+def remove_managed(root, version):
+    """Retire a managed install by renaming it. Never follow or delete user data."""
+    import stat
+    import uuid
+    if not re.fullmatch(r"\d{1,5}\.\d{1,5}\.\d{1,5}", version):
+        raise ValueError("Choose an installed Direct version.")
+    root = root.resolve()
+    path = root / version
+    exe = path / "lichii.exe"
+    if (path.resolve() != path or exe.resolve() != exe or path not in installed(root)
+            or not supports_direct(exe)):
+        raise ValueError("Only managed Direct builds can be removed.")
+    user = path / "user"
+    if not (user.is_symlink() or getattr(user.lstat(), "st_reparse_tag", None)
+            == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)):
+        raise ValueError("This version has a real user folder. Left all files in place.")
+    saved = root / f"removed-{version}-{uuid.uuid4().hex[:8]}"
+    path.rename(saved)
+    return saved
+
+
 def detect_users(saved_config="", selected_exe=""):
     candidates = []
     if selected_exe:

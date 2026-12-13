@@ -94,3 +94,32 @@ def test_find_saved_config_and_portable(tmp_path):
     config = user / "config" / "qt-config.ini"
     exe = tmp_path / "lichii.exe"
     assert c.detect_users(str(config), str(exe)).count(user.resolve()) == 1
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_remove_managed_without_touching_saves(tmp_path, monkeypatch, shared):
+    release = fixture(monkeypatch, package())
+    root = tmp_path / "managed"
+    original = tmp_path / "original"
+    original.mkdir()
+    exe = c.install(root, release, original if shared else None)
+    data = original if shared else root / "data"
+    (data / "save").write_bytes(b"keep")
+    backup = c.remove_managed(root, release.version)
+    assert not exe.exists() and not c.installed(root)
+    assert (data / "save").read_bytes() == b"keep"
+    assert (backup / "user").samefile(data)
+    backup.rename(exe.parent)
+    assert c.installed(root) == [exe.parent]
+    assert (exe.parent / "user" / "save").read_bytes() == b"keep"
+
+
+def test_reject_unmanaged_and_path_escape(tmp_path):
+    path = tmp_path / "0.2.4"
+    (path / "user").mkdir(parents=True)
+    exe = path / "lichii.exe"
+    exe.write_bytes(b"MZ" + MARKER)
+    for value in ("../original", "0.2.4", "."):
+        with pytest.raises(ValueError):
+            c.remove_managed(tmp_path, value)
+    assert exe.exists()

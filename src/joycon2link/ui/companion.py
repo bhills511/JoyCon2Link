@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QThread, Signal, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+    QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout,
 )
 
 from joycon2link.setup import companion as api
@@ -79,6 +79,9 @@ class CompanionDialog(QDialog):
         self.show_folder = QPushButton("Open folder")
         self.show_folder.clicked.connect(self.open_folder)
         row.addWidget(self.show_folder)
+        self.remove = QPushButton("Remove Direct…")
+        self.remove.clicked.connect(self.remove_selected)
+        row.addWidget(self.remove)
         box.addLayout(row)
         self.done_button = QPushButton("Done")
         self.done_button.clicked.connect(self.accept)
@@ -112,6 +115,7 @@ class CompanionDialog(QDialog):
         for path in api.installed(api.managed_root()):
             self.versions.addItem(path.name, str(path))
         self.show_folder.setEnabled(bool(self.versions.count()))
+        self.remove.setEnabled(bool(self.versions.count()) and not (self.worker and self.worker.isRunning()))
         self.action.setText("Check and install compatible update" if self.versions.count()
                             else "Download and install Lichii Direct")
         if self.versions.count():
@@ -122,6 +126,29 @@ class CompanionDialog(QDialog):
         if not self.completed:
             self.message.setText(f"Install location: {api.managed_root()}")
 
+    def remove_selected(self):
+        version = self.versions.currentText()
+        if not version or (self.worker and self.worker.isRunning()):
+            return
+        answer = QMessageBox.question(
+            self, "Remove Lichii Direct?",
+            f"Close Lichii first. Move Direct {version} into a backup folder? "
+            "Your original Lichii, settings and saves will stay in place. "
+            "This keeps the program files on disk for recovery.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            backup = api.remove_managed(api.managed_root(), version)
+        except (OSError, ValueError) as exc:
+            self.message.setText(f"Removal failed. {exc}")
+            return
+        self.completed = False
+        self.refresh()
+        self.message.setText(f"Direct {version} removed. To undo, rename {backup} back to {version}. "
+                             "For stock Lichii, turn off Direct in JC2L and restart.")
+
     def open_folder(self):
         path = self.versions.currentData()
         if path:
@@ -129,6 +156,7 @@ class CompanionDialog(QDialog):
 
     def start(self):
         self.message.setText("Checking GitHub for compatible releases…")
+        self.remove.setEnabled(False)
         self.worker = Download(self, self.users.currentData(), self.versions.itemText(0))
         self.worker.status.connect(self.message.setText)
         self.worker.ready.connect(self.success)
@@ -143,6 +171,7 @@ class CompanionDialog(QDialog):
         self.message.setText(f"Installed {path}\nOpen the folder and run lichii.exe. Enable Direct in JC2L and in Lichii under Controls → Advanced, then restart Lichii.")
 
     def finished_download(self):
+        self.remove.setEnabled(bool(self.versions.count()))
         for w in (self.action, self.done_button, self.users, self.browse):
             w.setEnabled(True)
 
