@@ -9,7 +9,7 @@ permissions:
 jobs:
   receiver:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - name: Check upstream release and nightly
@@ -33,7 +33,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            autoconf gcc-13 g++-13 git glslang-tools libglu1-mesa-dev libegl-dev \
+            pigz xvfb xauth libxcb-util1 libegl1 patchelf autoconf gcc-13 g++-13 git glslang-tools libglu1-mesa-dev libegl-dev \
             libdbus-1-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev \
             libpulse-dev libtool libudev-dev libxkbcommon-x11-0 \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
@@ -48,28 +48,81 @@ jobs:
           version: '6.8.3'
           modules: qtimageformats
           arch: linux_gcc_64
-      - name: Compile changed receiver and settings objects
+      - name: Build Lichii Direct
         working-directory: upstream
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DENABLE_QT=ON -DLICHII_USE_BUNDLED_QT=OFF "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR" -DLICHII_USE_BUNDLED_SDL3=ON -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON -DUSE_DISCORD_PRESENCE=OFF -DUSE_FASTER_LINKER=ON -DLICHII_ROOM=OFF -DLICHII_ROOM_STANDALONE=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-          python3 - <<'PY'
-          import json, subprocess, pathlib, shlex
-          changed=set(subprocess.check_output(['git','diff','--name-only'], text=True).splitlines())
-          changed.add('src/input_common/drivers/joycon2link.cpp')
-          sources={str(pathlib.Path(f).resolve()) for f in changed if f.endswith('.cpp')}
-          import os, concurrent.futures
-          root=pathlib.Path('build').resolve()
-          generated=root/'direct_ui'
-          generated.mkdir()
-          for ui in pathlib.Path('src').rglob('*.ui'):
-              subprocess.run([os.environ['QT_ROOT_DIR']+'/libexec/uic',str(ui),'-o',str(generated/('ui_'+ui.stem+'.h'))],check=True)
-          commands=[c for c in json.load(open('build/compile_commands.json')) if c['file'] in sources]
-          assert {c['file'] for c in commands}==sources, sources
-          def build(c):
-              args=shlex.split(c['command'])
-              args=[a for i,a in enumerate(args) if not (a=='-include' and 'cmake_pch' in args[i+1]) and 'cmake_pch' not in a and not a.startswith('-flto')]
-              print(c['file'],flush=True)
-              subprocess.run([*args,'-O0','-I'+str(generated)],cwd=c['directory'],check=True)
-          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              list(pool.map(build, commands))
-          PY
+          cmake --build build --target lichii lichii-cmd --parallel 4
+      - name: Assemble native packages
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          test -x build/bin/lichii
+          test -x build/bin/eden-cli
+          strip build/bin/lichii build/bin/eden-cli
+          tools="$RUNNER_TEMP/linuxdeploy"
+          mkdir -p "$tools"
+          arch=$(uname -m)   # aarch64 or x86_64
+          if [ ! -x "$tools/linuxdeploy-$arch.AppImage" ]; then
+            curl -fsSL -o "$tools/linuxdeploy-$arch.AppImage" \
+              "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage"
+          fi
+          if [ ! -x "$tools/linuxdeploy-plugin-qt-$arch.AppImage" ]; then
+            curl -fsSL -o "$tools/linuxdeploy-plugin-qt-$arch.AppImage" \
+              "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-$arch.AppImage"
+          fi
+          chmod +x "$tools"/*.AppImage
+          # The desktop file names its icon io.github.zortos293.lichii.
+          icon="$RUNNER_TEMP/io.github.zortos293.lichii.png"
+          cp dist/lichii.png "$icon"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          # Include Wayland platform plugins and their graphics/shell integrations.
+          export EXTRA_QT_MODULES=waylandcompositor
+          export EXTRA_PLATFORM_PLUGINS='libqwayland-egl.so;libqwayland-generic.so'
+          # Embedded in the AppImage metadata; matches the release tag (build-N) plus the commit.
+          export LDAI_VERSION="JC2L-4247156"
+          export LDAI_OUTPUT="Lichii-Direct-4247156-Linux-x86_64.AppImage"
+          export OUTPUT="$LDAI_OUTPUT"
+          export ARCH="$arch"
+          mkdir -p AppDir/usr/bin AppDir/usr/share/licenses
+          if [ -f build/bin/librenhdrum.so ]; then
+            cp build/bin/librenhdrum.so AppDir/usr/bin/
+            cp -r build/bin/licenses/renhdrum AppDir/usr/share/licenses/
+          fi
+          cp build/bin/nx2_switches.txt AppDir/usr/bin/
+          cp -a LICENSE* ../patches/Lichii-JoyCon2Link-Direct-4247156.patch AppDir/usr/share/licenses/
+          "$tools/linuxdeploy-$arch.AppImage" --appdir AppDir \
+            --executable build/bin/lichii \
+            --executable build/bin/eden-cli \
+            --exclude-library 'libvulkan.so*' \
+            --desktop-file dist/io.github.zortos293.lichii.desktop \
+            --icon-file "$icon" \
+            --plugin qt \
+            --output appimage
+          test -s "$LDAI_OUTPUT"
+          ls -la "$LDAI_OUTPUT"
+          test -f AppDir/usr/bin/qt.conf
+          mv AppDir lichii
+          ln -s usr/bin/lichii lichii/lichii
+          ln -s usr/bin/eden-cli lichii/eden-cli
+          tar -I pigz -cf "Lichii-Direct-4247156-Linux-x86_64.tar.gz" lichii
+          ls -la "Lichii-Direct-4247156-Linux-x86_64.tar.gz"
+
+
+          git archive --prefix=lichii-4247156/ -o Lichii-Direct-4247156-upstream-source.tar.gz HEAD
+          sha256sum Lichii-Direct-* > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lichii-Direct-4247156-Linux
+          path: |
+            upstream/Lichii-Direct-*
+            upstream/SHA256SUMS
+            upstream/LICENSE.txt
+            patches/Lichii-JoyCon2Link-Direct-4247156.patch
+            package/linux/remove-direct.sh
+      - name: Verify packaged startup
+        working-directory: upstream
+        run: |
+          unset LD_LIBRARY_PATH QT_PLUGIN_PATH QML2_IMPORT_PATH
+          xvfb-run -a timeout 12s ./lichii/AppRun && exit 1 || test "$?" = 124
