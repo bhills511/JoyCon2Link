@@ -1,6 +1,6 @@
 [project]
 name = "joycon2link"
-version = "0.2.3"
+version = "0.2.4"
 description = "Joy-Con 2 input and motion for Windows, with Windows Bluetooth and dedicated USB adapter support"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -39,3 +39,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.setuptools.package-data]
+"joycon2link.ui" = ["tick.svg", "down.svg"]

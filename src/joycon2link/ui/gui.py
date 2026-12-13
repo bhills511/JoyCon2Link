@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+from joycon2link import __version__
 from joycon2link.config import save_config
 from joycon2link.hub import Hub
 from joycon2link.input.mouse_mode import normalize_mouse_combo
@@ -117,14 +118,28 @@ QPlainTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     padding: 4px 8px;
     selection-background-color: #a74766;
 }
-QComboBox::drop-down { border: none; }
+QComboBox { padding-right: 30px; }
+QComboBox::drop-down { width: 26px; border: none; }
+QComboBox::down-arrow { image: url("@down@"); width: 14px; height: 10px; }
 QSlider::groove:horizontal { height: 4px; background: #2c313c; border-radius: 2px; }
 QSlider::handle:horizontal {
     width: 16px; height: 16px; margin: -6px 0; background: #7ee0c6; border-radius: 8px;
 }
 QCheckBox { spacing: 8px; padding: 2px 0; }
+QRadioButton { spacing: 10px; }
+QCheckBox::indicator, QRadioButton::indicator, QMenu::indicator:non-exclusive, QMenu::indicator:exclusive {
+    width: 16px; height: 16px; border: 2px solid #c3cbda; border-radius: 3px; background: #12141a;
+}
+QCheckBox::indicator:hover, QRadioButton::indicator:hover,
+QCheckBox::indicator:focus, QRadioButton::indicator:focus { border-color: #fe83a1; }
+QCheckBox::indicator:checked, QRadioButton::indicator:checked, QMenu::indicator:checked {
+    background: #7ee0c6; border-color: #7ee0c6; image: url("@tick@");
+}
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled { border-color: #80899b; }
+QCheckBox::indicator:disabled:checked, QRadioButton::indicator:disabled:checked { background: #879eab; }
+QCheckBox:disabled, QRadioButton:disabled { color: #949cad; }
 QDialog { background: #14171d; }
-"""
+""".replace("@down@", Path(__file__).with_name("down.svg").resolve().as_posix()).replace("@tick@", Path(__file__).with_name("tick.svg").resolve().as_posix())
 
 
 def _app_icon() -> QIcon:
@@ -351,7 +366,9 @@ class ControllerCard(QFrame):
 
     def show_info(self, info: dict) -> None:
         self.link_button.setVisible(bool(info.get("pc_link")))
-        self.link_button.setText("Disconnect")
+        self.link_button.setText("Disconnecting..." if info.get("link_paused") else "Disconnect")
+        self.link_button.setEnabled(not info.get("link_paused"))
+        self.link_button.setToolTip("Clear this session. Press a button or SYNC to reconnect.")
         self.address = str(info.get("address") or "")
         label = str(info.get("label") or "Controller")
         self.title.setText(label)
@@ -402,7 +419,12 @@ class ControllerCard(QFrame):
             self.mode.setCurrentIndex(index)
             self.mode.blockSignals(False)
         self.mouse_box.setEnabled(info.get("mouse_available", True))
-        self.mouse_box.setText("Mouse · Auto" if info.get("mouse_auto") else "Mouse mode")
+        mode = "Mouse · Auto" if info.get("mouse_auto") else "Mouse mode"
+        if info.get("mouse_enabled") and info.get("mouse"):
+            mode += " · Lifted" if info["mouse"][2] else " · Surface"
+        elif info.get("mouse_auto"):
+            mode += " · Off"
+        self.mouse_box.setText(mode)
         mouse_on = bool(info.get("mouse_enabled"))
         if self.mouse_box.isChecked() != mouse_on:
             self.mouse_box.blockSignals(True)
@@ -514,11 +536,18 @@ class _Half(QWidget):
 
     def show_info(self, info: dict) -> None:
         self.link_button.setVisible(bool(info.get("pc_link")))
-        self.link_button.setText("Disconnect")
+        self.link_button.setText("Disconnecting..." if info.get("link_paused") else "Disconnect")
+        self.link_button.setEnabled(not info.get("link_paused"))
+        self.link_button.setToolTip("Clear this session. Press a button or SYNC to reconnect.")
         self._address = str(info.get("address") or "")
         self.mouse_box.blockSignals(True)
         self.mouse_box.setEnabled(info.get("mouse_available", True))
-        self.mouse_box.setText("Mouse · Auto" if info.get("mouse_auto") else "Mouse mode")
+        mode = "Mouse · Auto" if info.get("mouse_auto") else "Mouse mode"
+        if info.get("mouse_enabled") and info.get("mouse"):
+            mode += " · Lifted" if info["mouse"][2] else " · Surface"
+        elif info.get("mouse_auto"):
+            mode += " · Off"
+        self.mouse_box.setText(mode)
         self.mouse_box.setChecked(bool(info.get("mouse_enabled")))
         self.mouse_box.blockSignals(False)
         self.mouse_box.setVisible(bool(self._address))
@@ -736,14 +765,15 @@ class SettingsPage(QWidget):
         self.idle_sleep = QSpinBox()
         self.idle_disconnect = QSpinBox()
         for field, value, label in (
-            (self.idle_sleep, cfg.idle_sleep_minutes, "Idle sleep"),
-            (self.idle_disconnect, cfg.idle_disconnect_minutes, "Idle disconnect"),
+            (self.idle_sleep, cfg.idle_sleep_minutes, "Sleep (drop Bluetooth link)"),
+            (self.idle_disconnect, cfg.idle_disconnect_minutes, "Disconnect (clear session)"),
         ):
             field.setRange(0, 1440)
             field.setSpecialValueText("Never")
             field.setSuffix(" min")
             field.setValue(value)
-            field.setToolTip("Minutes since the last input from each Bluetooth controller.")
+            field.setToolTip("Minutes since last input. Sleep releases Bluetooth and keeps the card. "
+                             "Disconnect clears the session like the card button. Both allow wake or SYNC.")
             form.addRow(label, field)
 
         self.hold = QSlider(Qt.Orientation.Horizontal)
@@ -1033,7 +1063,7 @@ class MainWindow(QMainWindow):
         self.stop_event = stop_event
         self._quitting = False
         self._cards: dict[str, ControllerCard] = {}
-        self.setWindowTitle("JoyCon2Link")
+        self.setWindowTitle(f"JoyCon2Link {__version__}")
         self.setWindowIcon(_app_icon())
         self.resize(1100, 720)
         self.setMinimumSize(900, 600)
@@ -1045,6 +1075,9 @@ class MainWindow(QMainWindow):
         self.settings_host = QWidget()
         self.settings_layout = QVBoxLayout(self.settings_host)
         self.tabs.addTab(self.settings_host, "Settings")
+        from joycon2link.ui.support import ReportingPage, HelpPage
+        self.tabs.addTab(ReportingPage(hub), "Reporting")
+        self.tabs.addTab(HelpPage(self._open_setup), "Help")
         self.tabs.currentChanged.connect(self._tab_changed)
         self.setCentralWidget(self.tabs)
         outer = QVBoxLayout(root)
@@ -1053,7 +1086,7 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         titles = QVBoxLayout()
-        title = QLabel("JoyCon2Link")
+        title = QLabel(f"JoyCon2Link {__version__}")
         title.setObjectName("title")
         subtitle = QLabel(
             "Independent project, not affiliated with Nintendo. "
@@ -1271,7 +1304,7 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(1)
 
     def _tab_changed(self, index):
-        if index and not self.settings_layout.count():
+        if index == 1 and not self.settings_layout.count():
             self.settings_layout.addWidget(SettingsPage(self.hub, self))
 
     def _close_settings(self):
@@ -1291,7 +1324,6 @@ class MainWindow(QMainWindow):
         cfg.mouse_target = "game" if cfg.mouse_target == "cursor" else "cursor"
         path = cfg.config_path
         if path is not None:
-            from joycon2link.config import save_config
 
             save_config(path, cfg)
         label = "the Windows cursor" if cfg.mouse_target == "cursor" else "the focused game"

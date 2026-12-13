@@ -214,7 +214,7 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
             log_decision(address, details, "session already scheduled")
             return
         hub.take_link_release(address)
-        if not hub.idle_reconnect_allowed(address, sync=bool(info and info.sync_advertisement)):
+        if not hub.idle_reconnect_allowed(address, sync=bool(info and info.sync_advertisement), advertisement=True):
             return
         model = info.model if info else known.get(address)
         if model is None or (address not in known and cfg.require_sync and not info.sync_advertisement):
@@ -239,6 +239,17 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
                 pending.pop(address).cancel()
             start(address_to_uint64(address), address, model)
 
+    def release_session(address):
+        timer = pending.pop(address, None)
+        if timer is not None:
+            timer.cancel()
+        task = sessions.get(address)
+        if task is None:
+            hub.take_link_release(address)
+        elif hub.link_paused(address):
+            task.cancel()
+
+    hub.on_link_release = lambda address: loop.call_soon_threadsafe(release_session, address)
     hub.on_link_resume = lambda address: loop.call_soon_threadsafe(resume, address)
     token = watcher.add_received(on_received)
     watcher.start()
@@ -270,6 +281,7 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
         await stop.wait()
     finally:
         supervisor.cancel()
+        hub.on_link_release = None
         hub.on_link_resume = None
         for timer in pending.values():
             timer.cancel()

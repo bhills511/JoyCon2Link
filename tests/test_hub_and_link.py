@@ -232,16 +232,26 @@ def test_idle_sleep_wake_and_disconnect_are_per_hand():
     now[0] = 300
     hub.poll_idle()
     assert hub.controllers[left].idle_sleeping
-    assert not hub.controllers[left].has_input
+    assert hub.link_paused(left)
     assert not hub.controllers[right].idle_sleeping
-    hub.on_report(left, _report(0))
+    hub.detach(left, "Idle sleep")
+    assert hub.take_link_release(left)
     assert hub.controllers[left].idle_sleeping
+    assert not hub.controllers[left].connected
+    assert hub.controllers[right].connected
+    assert not hub.idle_reconnect_allowed(left, advertisement=True)
+    now[0] += 4
+    assert hub.idle_reconnect_allowed(left, advertisement=True)
+    hub.attach(left, Model.LEFT, interval_ms=7.5, latency=0,
+               supervision_ms=2000, dle_tx_octets=251, mtu=247)
     hub.on_report(left, _report(int(Button.ZL)))
     assert hub.controllers[left].has_input
-
-    now[0] = 900
+    assert not hub.controllers[left].idle_sleeping
+    now[0] = 905
     hub.poll_idle()
+    hub.detach(left, "Idle disconnect")
     assert hub.take_link_release(left)
+    assert left not in hub.controllers
     assert not hub.idle_reconnect_allowed(left)
     assert hub.idle_reconnect_allowed(left, sync=True)
 

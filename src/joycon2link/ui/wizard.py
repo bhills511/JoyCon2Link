@@ -12,7 +12,7 @@ import subprocess
 import zipfile
 
 from joycon2link.config import bundle_root, save_config
-from joycon2link.ble.dongles import KNOWN_GOOD_IDS
+from joycon2link.ble.dongles import ADAPTERS, TESTED_ID, adapter_label, KNOWN_GOOD_IDS
 from joycon2link.hub import Hub
 from joycon2link.setup.guide import (
     DISCLAIMER,
@@ -53,7 +53,7 @@ class SetupWizard(QDialog):
         self.hub = hub
         self.first_run = first_run
         self.setWindowTitle("Set up JoyCon2Link")
-        self.resize(720, 560)
+        self.resize(760, 660)
         self._page = 0
         self._choice = hub.cfg.backend
         root = QVBoxLayout(self)
@@ -74,7 +74,7 @@ class SetupWizard(QDialog):
 
         try:
             adapters = {dev.id_text: dev for dev in enumerate_usb()
-                        if dev.vidpid in KNOWN_GOOD_IDS and dev.hci_interfaces()}
+                        if dev.id_text in ADAPTERS and dev.hci_interfaces()}
         except Exception:
             adapters = {}
         winrt = winrt_available()
@@ -96,13 +96,34 @@ class SetupWizard(QDialog):
                 button.setChecked(True)
         self.adapter = QComboBox()
         self.adapter.addItem("Choose a dedicated adapter automatically", "auto")
-        for usb_id, device in adapters.items():
-            self.adapter.addItem(f"{device.product or 'Bluetooth adapter'} ({usb_id})", usb_id)
-        previous = hub.cfg.dongle_select
+        for usb_id in ADAPTERS:
+            present = usb_id in adapters
+            suffix = "" if present else " (not detected)"
+            self.adapter.addItem(adapter_label(usb_id) + suffix, usb_id)
+            if not present and usb_id != hub.cfg.dongle_select.lower():
+                self.adapter.model().item(self.adapter.count() - 1).setEnabled(False)
+        self.speed = QComboBox()
+        self.speed.addItem("Keep current timing", None)
+        self.speed.addItem("Request 7.5 ms for one or two Joy-Cons", 7.5)
+        self.speed.addItem("Request 30 ms for one or two Joy-Cons", 30.0)
+        previous = hub.cfg.dongle_select.lower()
         if previous != "auto" and self.adapter.findData(previous) < 0:
             self.adapter.addItem(f"Saved adapter ({previous})", previous)
+        auto_available = any(d.vidpid in KNOWN_GOOD_IDS for d in adapters.values())
+        if adapters and not auto_available:
+            self.adapter.model().item(0).setEnabled(False)
+        if adapters and previous not in adapters and (
+            (self._choice != "bumble" and previous != "auto") or (previous == "auto" and not auto_available)
+        ):
+            previous = next((k for k in ADAPTERS if k in adapters), "auto")
         self.adapter.setCurrentIndex(max(0, self.adapter.findData(previous)))
         choice_col.addWidget(self.adapter)
+        choice_col.addWidget(self.speed)
+        self.notice = QLabel()
+        self.notice.setObjectName("warn")
+        self.notice.setWordWrap(True)
+        choice_col.addWidget(self.notice)
+        self.adapter.currentIndexChanged.connect(self._update_adapter)
         self.group.buttonToggled.connect(lambda *_: self._update_adapter())
         self.bluetooth_settings = QPushButton("Open Windows Bluetooth settings")
         self.bluetooth_settings.clicked.connect(
@@ -139,7 +160,13 @@ class SetupWizard(QDialog):
         self._show()
 
     def _update_adapter(self) -> None:
-        self.adapter.setVisible(self._selected() == "bumble")
+        dedicated = self._selected() == "bumble"
+        self.adapter.setVisible(dedicated)
+        self.speed.setVisible(dedicated)
+        self.notice.setVisible(dedicated)
+        self.notice.setText("WinUSB replaces Windows Bluetooth on this adapter. Use a spare."
+                            if self.adapter.currentData() == TESTED_ID else
+                            "Only UB500 (2357:0604) is confirmed at 7.5 ms. Use a spare adapter for WinUSB.")
 
     def _selected(self) -> str:
         button = self.group.checkedButton()
@@ -167,6 +194,8 @@ class SetupWizard(QDialog):
     def _pages(self) -> list[tuple[str, str, bool]]:
         choice = self._selected()
         guide = _guide(choice)
+        if choice == "bumble":
+            guide = self.adapter.currentText() + "\n\n" + guide
         return [
             (
                 "What you are setting up",
@@ -174,7 +203,7 @@ class SetupWizard(QDialog):
                 + DISCLAIMER,
                 False,
             ),
-            ("Choose your Bluetooth connection",
+            ("Choose one Bluetooth connection",
              "Auto uses the best supported connection it can start. "
              "Select an option below to override it.", True),
             ("Pair your controllers", guide, False),
@@ -198,8 +227,8 @@ class SetupWizard(QDialog):
         if os.name != "nt":
             QMessageBox.information(self, "Dedicated adapter", "WinUSB setup requires Windows.")
             return
-        target = str(self.adapter.currentData())
-        hardware = "TP-Link UB500 (2357:0604) or RTL8761BU (0BDA:8771)" if target == "auto" else target
+        target = str(self.adapter.currentData()) if self._selected() == "bumble" else "auto"
+        hardware = "TP-Link UB500 (2357:0604) or RTL8761BU (0BDA:8771)" if target == "auto" else self.adapter.currentText()
         if QMessageBox.question(
             self, "Dedicated adapter",
             f"Use Zadig to select only the Bluetooth interface of {hardware}. "
@@ -292,6 +321,8 @@ class SetupWizard(QDialog):
         cfg.backend = self._selected()
         if cfg.backend == "bumble":
             cfg.dongle_select = str(self.adapter.currentData())
+            if self.speed.currentData() is not None:
+                cfg.interval_ms = cfg.dual_interval_ms = self.speed.currentData()
         cfg.lichii_direct = self.direct.isChecked()
         cfg.setup_complete = complete
         if cfg.backend == "hid":

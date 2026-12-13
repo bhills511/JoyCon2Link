@@ -6,6 +6,8 @@ from pathlib import Path
 
 root = Path(SPECPATH)
 datas = [(str(root / name), ".") for name in ("joycon2link.toml", "LICENSE", "NOTICE")]
+for icon in ("tick.svg", "down.svg"):
+    datas.append((str(root / "src/joycon2link/ui" / icon), "joycon2link/ui"))
 datas.append((str(root / "firmware"), "firmware"))
 datas.append((str(root / "patches"), "patches"))
 binaries = []
@@ -49,6 +51,7 @@ exe = EXE(
     strip=False,
     upx=True,
     console=False,
+    uac_admin=False,  # Keep the controller UI at the caller's privilege level.
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

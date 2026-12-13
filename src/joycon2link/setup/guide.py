@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from joycon2link.ble.dongles import KNOWN_GOOD_IDS, UNSUITABLE_IDS, UsbDev
+from joycon2link.ble.dongles import ADAPTERS, TESTED_ID, UNSUITABLE_IDS, UsbDev
 
 ZADIG_URL = "https://zadig.akeo.ie/"
 VIGEM_URL = "https://github.com/nefarius/ViGEmBus/releases"
@@ -48,7 +48,7 @@ ZADIG_STEPS = (
     "Plug in only the dongle you mean to dedicate. Unplug other Bluetooth adapters until this is done.",
     "Download Zadig from zadig.akeo.ie and open it.",
     "Menu Options, then List All Devices.",
-    "In the dropdown, pick the dongle whose USB ID is 2357 0604 (TP-Link UB500) or 0BDA 8771 (generic RTL8761BU).",
+    "Match the selected adapter ID exactly. TP-Link UB500 uses 2357 0604. Stop if you cannot identify it.",
     "Reject 2357 013C and 0BDA C820. Those are RTL8821CU boards, and that chip did not work.",
     "Reject anything named 802.11, Wireless LAN, or USB Composite Device. Those are Wi-Fi or the parent device.",
     "The driver box on the right must say WinUSB. Click Replace Driver and wait until it finishes.",
@@ -57,21 +57,23 @@ ZADIG_STEPS = (
 
 REVERT_STEPS = (
     "Open Device Manager, then View, then Devices by connection.",
-    "Find the dongle. Right-click the entry whose driver is WinUSB and whose id is USB\\VID_2357&PID_0604 or USB\\VID_0BDA&PID_8771.",
+    "Find the dongle. Right-click the entry whose driver is WinUSB and whose hardware ID matches the adapter you set up.",
     "Uninstall device. Check Delete the driver software for this device.",
     "Unplug the dongle, wait five seconds, plug it back in.",
     "Windows should load the vendor Bluetooth driver again. If it does not, install the adapter's driver package and reboot once.",
 )
 
 KNOWN_GOOD_TEXT = (
-    "Known-good chip: Realtek RTL8761B / RTL8761BU. "
-    "Example: TP-Link UB500, USB 2357:0604. Generic boards often show up as 0BDA:8771. "
+    "Confirmed at 7.5 ms: TP-Link UB500 (2357:0604). "
+    "Unconfirmed: ASUS USB-BT500 (0b05:190e), Edimax BT-8500 (7392:c611) and generic RTL8761BU (0bda:8771). "
     "The RTL8821CU (Archer T2UB Nano, 2357:013C or 0BDA:C820) did not work."
 )
 
 
 def classify_dongle(device: UsbDev) -> str:
-    if device.vidpid in KNOWN_GOOD_IDS:
+    if device.id_text in ADAPTERS and device.id_text != TESTED_ID:
+        return "unconfirmed " + ADAPTERS[device.id_text]
+    if device.id_text == TESTED_ID:
         if device.interfaces and not device.hci_interfaces():
             return "known-good, but no Bluetooth interface is visible"
         return "known-good RTL8761BU"

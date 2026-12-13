@@ -100,13 +100,13 @@ def test_enabled_mouse_moves_and_a_lift_does_not():
     hub.attach(address, Model.RIGHT, interval_ms=7.5, latency=0, supervision_ms=2000, dle_tx_octets=251, mtu=247)
     hub.set_mouse_enabled(address, True)
     hub.on_report(address, _report(0, (100, 100, 0x10, 0x04), 1), host_time=0)
-    hub.on_report(address, _report(int(Button.A), (110, 100, 0x10, 0x04), 2), host_time=1)
+    hub.on_report(address, _report(int(Button.A), (110, 100, 0x113d, 0x0080), 2), host_time=1)
     assert ("move", 10, 0, "cursor") in sink.events
     assert ("button", "left", True) in sink.events
     _gen, pad, _samples = hub.take_output()
     assert not pad.a
     sink.events.clear()
-    hub.on_report(address, _report(0, (120, 100, 0x10, 0x0080), 3), host_time=2)
+    hub.on_report(address, _report(0, (120, 100, 0x11ff, 0x0c0f), 3), host_time=2)
     assert sink.events == []
 
 
@@ -199,3 +199,10 @@ def test_wizard_dialog_builds():
     app.processEvents()
     assert dialog.choices.isVisible()
     dialog.close()
+
+
+def test_common_report_contact_uses_full_distance_word():
+    for distance in (0x0082, 0x0091, 0x00ff, 0x02ac, 0x038a, 0x0494, 0x07b2):
+        assert not parse_mouse(_report(mouse=(1, 2, 0x113d, distance))).lifted
+    for distance in (0x0c0f, 0x0c10, 0x0c40, 0xffff):
+        assert parse_mouse(_report(mouse=(1, 2, 0x11ff, distance))).lifted

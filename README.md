@@ -4,6 +4,12 @@ JoyCon2Link is an independent program. It is not affiliated with, endorsed by, o
 
 It feeds those controllers to PC games and to Switch emulators (Eden, Lichii, and other yuzu-family builds) as a virtual Xbox pad plus a motion stream on `127.0.0.1:26760`.
 
+## Version 0.2.4
+
+This release keeps the 0.2.3 controls and Lichii Direct protocol. Dedicated Bluetooth adapters now stagger simultaneous Joy-Con connections, retry a failed initial setup sooner, and respond to a new wake signal during a retry delay. The second controller can take about three seconds longer to connect. The 7.5 ms option remains available.
+
+After an extended idle period, the left controller sometimes lost its Bluetooth link shortly after reconnecting in hardware tests. If that happens, press a regular button on the affected controller to wake it again. The Reporting tab can prepare a GitHub issue for you to review. Help lists confirmed and unconfirmed adapters separately.
+
 ## Quick setup
 
 1. Open **Connection setup**. Leave **Auto (recommended)** selected to try a detected supported dedicated adapter first and fall back to Windows Bluetooth if the adapter cannot start. Choose Windows Bluetooth explicitly to use the Windows-selected receiver, or select a dedicated adapter from the detected options.

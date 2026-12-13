@@ -19,6 +19,21 @@ from dataclasses import dataclass, field
 
 HCI_CLASS = (0xE0, 0x01, 0x01)
 
+# Match the USB ID, not a product name. These IDs are in Bumble's RTL8761BUV table.
+TESTED_ID = "2357:0604"
+ADAPTERS = {
+    TESTED_ID: "TP-Link UB500",
+    "0b05:190e": "ASUS USB-BT500",
+    "7392:c611": "Edimax BT-8500",
+    "0bda:8771": "Generic Realtek RTL8761BU",
+}
+
+
+def adapter_label(usb_id: str) -> str:
+    status = "Confirmed" if usb_id == TESTED_ID else "Unconfirmed"
+    return f"{ADAPTERS[usb_id]} ({usb_id}) - {status}"
+
+
 # Auto-detect order. RTL8761BU first; that is the chip that held 7.5 ms.
 KNOWN_GOOD_IDS: tuple[tuple[int, int], ...] = (
     (0x2357, 0x0604),  # TP-Link UB500, RTL8761BU
@@ -263,8 +278,8 @@ def describe_devices(devices: list[UsbDev]) -> str:
     lines = []
     for device in devices:
         flag = ""
-        if device.vidpid in KNOWN_GOOD_IDS:
-            flag = "  known-good RTL8761BU"
+        if device.id_text in ADAPTERS:
+            flag = "  " + adapter_label(device.id_text)
         elif device.vidpid in UNSUITABLE_IDS:
             flag = "  RTL8821CU (did not work)"
         ifaces = ", ".join(

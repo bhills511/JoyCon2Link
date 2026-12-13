@@ -8,6 +8,7 @@ platforms keep logging in the log file.
 from __future__ import annotations
 
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 
 _HANDLER_FLAG = "_joycon2link_console"
@@ -17,7 +18,7 @@ def configure_process_logging(path) -> None:
     """File log always. A stream handler only when a console already exists."""
 
     handlers: list[logging.Handler] = [
-        logging.FileHandler(path, encoding="utf-8"),
+        RotatingFileHandler(path, maxBytes=4 * 1024 * 1024, backupCount=3, encoding="utf-8"),
     ]
     stream = sys.stderr if sys.stderr is not None else sys.stdout
     if stream is not None:

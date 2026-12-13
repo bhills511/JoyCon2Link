@@ -9,18 +9,17 @@ uint16s: X, Y, surface quality, lift/distance. The high-frequency reports
 Those uint16 X/Y values are treated as a wrapping position. The delta is the
 signed difference from the previous sample. Whether the controller sends a
 true absolute position or a wrapping counter is not confirmed on hardware
-here. Lift uses the low byte of the distance word and the joy2-protocol
-on-surface threshold (below 0x40). That threshold was published for a
-different report's quality byte, so a lifted common-report Joy-Con may not
-match it.
+here. On the common BLE report the distance word must be
+compared intact. Right-hand captures showed flat readings near 0x0080,
+swipes reaching 0x07b2, and a lifted plateau at 0x0c0f..0x0c10.
+The cutoff is empirical for this report, not for high-frequency reports.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-# joy2-protocol DEFAULT_MOUSE_LIFT_THRESHOLD. On-surface is below this.
-LIFT_THRESHOLD = 0x40
+LIFT_THRESHOLD = 0x0C00
 MOUSE_OFFSET = 0x10
 
 
@@ -33,9 +32,9 @@ class MouseSample:
 
     @property
     def lifted(self) -> bool:
-        if self.lod == 0xFFFF:
-            return True
-        return (self.lod & 0xFF) >= LIFT_THRESHOLD
+        # Preserve the no-quality 0x00ff sentinel without mistaking valid
+        # tracking samples whose low byte happens to be 0xff for a lift.
+        return self.lod >= LIFT_THRESHOLD or (self.lod == 0x00FF and self.squal == 0)
 
 
 @dataclass(frozen=True)

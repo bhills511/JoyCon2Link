@@ -112,7 +112,11 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     async def poll_idle() -> None:
         while not stop.is_set():
             await asyncio.sleep(0.5)
-            hub.poll_idle()
+            try:
+                hub.poll_idle()
+            except Exception:
+                log.exception("Idle check failed, will retry")
+                await asyncio.sleep(2)
 
     idle_task = asyncio.create_task(poll_idle())
     pump_task = asyncio.create_task(pump())

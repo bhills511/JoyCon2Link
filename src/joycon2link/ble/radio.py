@@ -166,6 +166,142 @@ async def subscribe_command_replies(peer, input_char, on_reply, *, notify_mask: 
 MAX_CONNECT_FAILURES = 12
 
 
+async def run_link_session(session):
+    """Only cancellation of the guard itself should stop reconnecting."""
+    try:
+        return await session
+    except asyncio.CancelledError as exc:
+        if asyncio.current_task().cancelling():
+            raise
+        raise ConnectionError("Bluetooth session cancelled by transport") from exc
+
+
+def track_guard(guards, busy, address, task):
+    """Release ownership on every exit, including cancellation before startup."""
+    key = guard_key(address)
+    busy[key] = address
+    guards[key] = task
+
+    def finished(done):
+        if guards.get(key) is done:
+            guards.pop(key)
+            busy.pop(key, None)
+            log.info("%s: connection task ended, listening for wake or SYNC", address)
+        if not done.cancelled() and (error := done.exception()) is not None:
+            log.error("%s: connection task failed", address, exc_info=error)
+
+    task.add_done_callback(finished)
+
+
+def release_session(hub, guards, busy, address: str, grace: float = 4.5) -> None:
+    """Run on the radio loop and retire only the requested controller's guard."""
+    key = guard_key(address)
+    task = guards.get(key)
+
+    def finish(done=None):
+        if guards.get(key) is not done and key in guards:
+            return  # A replacement session owns the address.
+        guards.pop(key, None)
+        busy.pop(key, None)
+        if hub.link_paused(address):
+            live = hub.controllers.get(address)
+            if live and live.connected:
+                hub.detach(address, "Session reset")
+            hub.take_link_release(address)
+            hub.set_link_state(address, "down")
+
+    if task is None or task.done():
+        finish(task)
+        return
+    task.add_done_callback(finish)
+
+    def cancel_stalled():
+        if guards.get(key) is task and hub.link_paused(address) and not task.done():
+            task.cancel()
+
+    # Normally the session watcher notices within 250 ms. Give it time for
+    # both bounded disconnect attempts. Cancel a hung setup or reconnect too.
+    live = hub.controllers.get(address)
+    if live and live.connected:
+        asyncio.get_running_loop().call_later(grace, cancel_stalled)
+    else:
+        cancel_stalled()
+
+
+async def disconnect_link(connection, address: str) -> bool:
+    """Connection.disconnect supplies Bumble's required HCI reason."""
+    try:
+        await asyncio.wait_for(connection.disconnect(), timeout=2.0)
+    except Exception as exc:
+        log.warning("%s: BLE disconnect not confirmed: %r", address, exc)
+        return False
+    log.info("%s: BLE disconnect confirmed", address)
+    return True
+
+
+class WakeSpacing:
+    """Experiment: separate different pads' link opens, never delay reports."""
+
+    def __init__(self):
+        self.last = None
+        self.until = 0.0
+        self.release = asyncio.Event()
+
+    def opened(self, address, now):
+        self.last = guard_key(address)
+        self.until = now + 3.25
+        self.release = asyncio.Event()
+        return self.release
+
+    def ended(self, token):
+        if token is not None:
+            token.set()
+            if token is self.release:
+                self.until = 0.0
+
+    async def wait(self, delay, stop):
+        tasks = [asyncio.create_task(event.wait()) for event in (self.release, stop)]
+        try:
+            await asyncio.wait(tasks, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def delay(self, address, now):
+        if self.last == guard_key(address):
+            return 0.0
+        return max(0.0, self.until - now)
+
+
+class WakeRetries:
+    """Only a validated advertisement for a sleeping retry task may interrupt it."""
+
+    def __init__(self):
+        self.pending = {}
+
+    def signal(self, owner):
+        event = self.pending.get(owner)
+        if event is not None:
+            event.set()
+
+    async def wait(self, delay):
+        owner = asyncio.current_task()
+        event = self.pending[owner] = asyncio.Event()
+        try:
+            return await asyncio.wait_for(event.wait(), delay)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self.pending.pop(owner, None)
+
+
+def setup_retry_delay(delay, failed_setup, used_fast_retry):
+    if failed_setup and not used_fast_retry:
+        return min(delay, 0.25)
+    return delay
+
+
 def should_retire(failures: int, limit: int = MAX_CONNECT_FAILURES) -> bool:
     return failures >= max(1, limit)
 
@@ -237,7 +373,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     # a previous session closed (it alternates run to run). Reopen and retry.
     transport = None
     device = None
-    for attempt in range(1, 5):
+    powered = False
+    for attempt in range(1, 7):
         if stop.is_set():
             return
         transport = None
@@ -247,6 +384,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 "JoyCon2Link", Address("F0:F1:F2:F3:F4:F5"), transport.source, transport.sink,
             )
             await asyncio.wait_for(device.power_on(), 6.0)
+            powered = True
             break
         except Exception as exc:
             hub.note(f"radio start attempt {attempt} failed ({type(exc).__name__}); reopening")
@@ -255,10 +393,18 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     await asyncio.wait_for(transport.close(), 2.0)
             except Exception:
                 pass
+            if attempt == 4:
+                from .recovery import request_restart
+                if stop.is_set():
+                    return
+                if not await asyncio.to_thread(request_restart, choice.device.vidpid, devices):
+                    break
+                hub.note("Windows restarted the dedicated adapter. Reopening it.")
+                await asyncio.sleep(2.0)
             await asyncio.sleep(0.5)
-    else:
-        hub.set_banner("Dedicated adapter did not respond after four attempts. Reconnect it and restart JoyCon2Link.")
-        raise RuntimeError("the Bluetooth dongle did not answer after 4 tries; replug it")
+    if not powered:
+        hub.set_banner("Dedicated adapter did not respond after startup retries. Reconnect it and restart JoyCon2Link.")
+        raise RuntimeError("the Bluetooth dongle did not answer after startup retries; replug it")
     hub.note("radio powered on")
     async with transport:
         device.pairing_config_factory = lambda _connection: PairingConfig(
@@ -301,6 +447,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
         console_host: dict[str, str] = {}
         claim_tasks: list[asyncio.Task] = []  # kept alive; none of them blocks a session
         scan_lock = asyncio.Lock()
+        spacing = WakeSpacing()
+        retries = WakeRetries()
         feedback_event = asyncio.Event()
         loop = asyncio.get_running_loop()
         hub.on_feedback_wake = lambda: loop.call_soon_threadsafe(feedback_event.set)
@@ -314,8 +462,13 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     filter_duplicates=False,
                 )
 
+        pair_generation = hub.pair_generation
         await ensure_scan()
         hub.note("scanning. Hold SYNC on a Joy-Con until the LED searches.")
+
+        hub.on_link_release = lambda address: loop.call_soon_threadsafe(
+            release_session, hub, guards, busy, address
+        )
 
         def on_advertisement(advertisement) -> None:
             if stop.is_set() or not advertisement.is_connectable:
@@ -328,7 +481,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 return
             address = str(advertisement.address)
             if hub.link_paused(address) or not hub.idle_reconnect_allowed(
-                address, sync=info.sync_advertisement
+                address, sync=info.sync_advertisement, advertisement=True
             ):
                 return
             if info.host_address and info.host_address != b"\x00" * 6:
@@ -343,6 +496,9 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 if not any(key in cfg.remembered for key in lookup_keys(address)):
                     return
             key = guard_key(address)
+            previous = guards.get(key)
+            if previous is None or previous.done():
+                busy.pop(key, None)
             owner = guard_conflict(busy, address)
             if owner is not None and owner.casefold() != address.casefold():
                 if live_session(address) is not None:
@@ -360,15 +516,15 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 log.info(
                     "connect %s: advertising; taking over from %s", address, owner
                 )
-                busy[key] = address
             elif owner is not None:
+                retries.signal(previous)
                 return
-            else:
-                busy[key] = address
-            guards[key] = asyncio.create_task(
+            log.info("%s: connecting from %s advertisement", address,
+                     "SYNC" if info.sync_advertisement else "wake")
+            track_guard(guards, busy, address, asyncio.create_task(
                 _connect_guard(advertisement.address, address, info.model),
                 name=f"joycon-{address}",
-            )
+            ))
 
         def _release_busy(address: str) -> None:
             key = guard_key(address)
@@ -395,8 +551,12 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
 
             attempt = 0
             handed_to_scan = False
-            while not stop.is_set():
-                ran = False
+            used_fast_retry = False
+            while not stop.is_set() and not hub.link_paused(address):
+                connection = None
+                first_report = loop.create_future()
+                failed_setup = False
+                token = None
                 phase = "connecting" if attempt == 0 else f"reconnecting ({attempt})"
                 hub.set_link_state(address, phase)
                 hub.note(f"reconnect {model.label} {address}: {phase}, direct connect")
@@ -421,6 +581,15 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     if scan_lock.locked():
                         log.info("reconnect %s %s: waiting for the radio", model.label, address)
                     async with scan_lock:
+                        delay = spacing.delay(address, loop.time())
+                        if delay:
+                            log.info("%s: spacing second connection by %.3f s", address, delay)
+                            hub.set_link_state(address, "waiting for first controller")
+                            # Keep scanning, so other wake advertisements are still heard.
+                            await spacing.wait(delay, stop)
+                            if stop.is_set() or hub.link_paused(address):
+                                break
+                            hub.set_link_state(address, phase)
                         if device.scanning:
                             await device.stop_scanning()
                         try:
@@ -443,6 +612,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                                 own_address_type=OwnAddressType.PUBLIC,
                                 timeout=timeout,
                             )
+                            token = spacing.opened(address, loop.time())
                         finally:
                             try:
                                 await ensure_scan()
@@ -451,25 +621,30 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                             # Let Bumble finish tearing the failed attempt down
                             # before the next one claims the radio.
                             await asyncio.sleep(0)
-                    ran = True
                     hub.set_link_state(address, "waiting for input")
                     hub.note(f"reconnect {model.label} {address}: link open")
                     log.info("reconnect %s %s: link open", model.label, address)
                     try:
-                        await _supervise_session(connection, address, model)
+                        await run_link_session(_supervise_session(connection, address, model, first_report, token))
                         attempt = 0
-                    except (Exception, asyncio.CancelledError):
-                        try:
-                            await asyncio.wait_for(device.disconnect(connection), 2.0)
-                        except Exception as exc:
-                            log.debug("%s: disconnect after setup failure: %s", address, exc)
+                        used_fast_retry = False
+                    except Exception:
+                        failed_setup = not first_report.done()
+                        if not token.is_set():
+                            spacing.ended(token)
+                            await disconnect_link(connection, address)
                         raise
+                    finally:
+                        spacing.ended(token)
                     if stop.is_set() or hub.link_paused(address):
                         break
                     hub.set_link_state(address, "reconnecting (0)")
                     hub.note(f"reconnect {model.label} {address}: dropped, direct connect again")
                     log.info("reconnect %s %s: session ended, retrying", model.label, address)
                 except asyncio.CancelledError:
+                    if connection is not None:
+                        spacing.ended(token)
+                        await disconnect_link(connection, address)
                     raise
                 except Exception as exc:
                     attempt += 1
@@ -484,6 +659,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                             "reconnect %s %s: retiring the guard after %d failures",
                             model.label, address, attempt,
                         )
+                        hub.set_link_state(address, "waiting for wake or SYNC")
                         _release_busy(address)
                         return
                     kind = classify_connect_error(str(exc))
@@ -501,9 +677,13 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 if not cfg.reconnect or stop.is_set():
                     break
                 delay = reconnect_delay(attempt, cfg.reconnect_initial_s, cfg.reconnect_max_s)
-                hub.note(f"reconnect {model.label} {address}: next try in {delay:.0f}s")
-                await asyncio.sleep(delay)
-                del ran
+                delay = setup_retry_delay(delay, failed_setup, used_fast_retry)
+                if failed_setup and not used_fast_retry:
+                    used_fast_retry = True
+                    log.info("%s: setup failed before input, retrying in %.3f s", address, delay)
+                hub.note(f"reconnect {model.label} {address}: next try in {delay:g}s")
+                if await retries.wait(delay):
+                    log.info("%s: fresh advertisement interrupted retry delay", address)
             if not handed_to_scan:
                 hub.take_link_release(address)
                 _release_busy(address)
@@ -606,12 +786,13 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 log.info(f"pairing {address}: failed, bond left alone: {exc}")
                 log.info("pairing %s failed: %s", address, exc)
 
-        async def _supervise_session(connection, address: str, model: Model) -> None:
+        async def _supervise_session(connection, address: str, model: Model, first_report, token) -> None:
             loop = asyncio.get_running_loop()
-            first_report = loop.create_future()
             disconnected = loop.create_future()
 
             def on_drop(reason) -> None:
+                spacing.ended(token)
+                log.info("%s: Bluetooth disconnect reason %s", address, reason)
                 if not disconnected.done():
                     disconnected.set_result(reason)
 
@@ -663,6 +844,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             attached = False
             reason = "closed"
             feedback_task: asyncio.Task | None = None
+            claim_task = silence_task = stop_wait = None
+            accepting = True
             watch = SilenceWatch(
                 limit_s=cfg.stale_after_s, last=asyncio.get_running_loop().time()
             )
@@ -703,6 +886,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     )
 
                 def on_input(value: bytes) -> None:
+                    if not accepting:
+                        return
                     try:
                         hub.on_report(address, bytes(value))
                         watch.feed(asyncio.get_running_loop().time())
@@ -735,6 +920,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                             name=f"pair-{address}",
                         )
                     )
+                    claim_task = claim_tasks[-1]
                 rate = input_char.get_descriptor(target_rate)
                 if rate is not None:
                     try:
@@ -828,21 +1014,23 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                     reason = f"link lost ({disconnected.result()})"
                 elif silent in done:
                     idle = silent.result()
-                    reason = "Disconnected manually" if idle is None else f"silent for {idle:.0f} s"
+                    if idle is None:
+                        live = hub.controllers.get(address)
+                        reason = "Idle sleep" if live and live.idle_sleeping else "Session reset"
+                    else:
+                        reason = f"silent for {idle:.0f} s"
                     log.info("%s %s: %s, dropping the link", model.label, address, reason)
                     hub.note(f"{model.label} {address}: {reason}")
-                    try:
-                        await asyncio.wait_for(device.disconnect(connection), 2.0)
-                    except Exception:
-                        pass
-                if stop.is_set():
-                    try:
-                        await asyncio.wait_for(device.disconnect(connection), 2.0)
-                    except Exception:
-                        pass
+                    if not await disconnect_link(connection, address) and not disconnected.done():
+                        hub.set_banner(f"{model.label}: Bluetooth disconnect not confirmed. Retrying.")
+                        await disconnect_link(connection, address)
+                elif stop.is_set():
+                    await disconnect_link(connection, address)
             finally:
-                if feedback_task is not None:
-                    feedback_task.cancel()
+                accepting = False
+                for child in (feedback_task, claim_task, silence_task, stop_wait):
+                    if child is not None:
+                        child.cancel()
                 if attached:
                     hub.detach(address, reason)
 
@@ -925,27 +1113,34 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 hub.note(f"skipping remembered {mac}: {exc}")
                 continue
             label = str(peer)
-            busy[guard_key(label)] = label
             hub.note(f"reconnecting remembered {remembered_model.label} {label}")
             hub.set_link_state(label, "reconnecting (0)")
-            guards[guard_key(label)] = asyncio.create_task(
+            track_guard(guards, busy, label, asyncio.create_task(
                 _connect_guard(peer, label, remembered_model),
                 name=f"joycon-remembered-{mac}",
-            )
+            ))
         try:
             while not stop.is_set():
                 try:
                     await asyncio.wait_for(stop.wait(), 1.0)
                 except asyncio.TimeoutError:
-                    if not scan_lock.locked() and not device.scanning:
+                    refresh = pair_generation != hub.pair_generation
+                    if not scan_lock.locked() and (refresh or not device.scanning):
                         try:
                             async with scan_lock:
+                                if refresh:
+                                    pair_generation = hub.pair_generation
+                                    if device.scanning:
+                                        await asyncio.wait_for(device.stop_scanning(), 2.0)
                                 await asyncio.wait_for(ensure_scan(), 2.0)
+                                if refresh:
+                                    log.info("Pair requested: refreshed Bluetooth scan")
                         except Exception as exc:
                             log.warning("Scan recovery failed: %s", exc)
                             hub.set_banner("Scanning stalled. Reconnect the dedicated adapter if this persists.")
         finally:
             hub.on_feedback_wake = None
+            hub.on_link_release = None
             pending = [*guards.values(), *claim_tasks]
             if pending:
                 _, remaining = await asyncio.wait(pending, timeout=2.2)

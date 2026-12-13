@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
-from joycon2link.ble.address import canonical_key
+from joycon2link.ble.address import canonical_key, guard_key
 from joycon2link.config import AppConfig, mode_for, save_config, sideways_quarter
 from joycon2link.diag.timing import TimingStats, TimingWindow
 from joycon2link.output.lichii_direct import LichiiDirect
@@ -125,6 +125,8 @@ class LiveController:
     mouse_clicks: ClickState = field(default_factory=ClickState)
     mouse_pointer: PointerAccumulator = field(default_factory=PointerAccumulator)
     last_mouse: tuple | None = None
+    optical_window: list = field(default_factory=list)
+    optical_logged: int = 0
     output_buttons: int | None = None
     mouse_held: set[str] = field(default_factory=set)
     raw_gyro_dps: tuple[float, float, float] | None = None
@@ -150,6 +152,7 @@ class Hub:
         self._lock = threading.RLock()
         self.mode_gesture = ModeGesture(cfg.mode_hold_s, cfg.mode_hold_buttons)
         self.on_link_resume = None
+        self.on_link_release = None
         self._rumble: dict[str, tuple[int, float]] = {}
         self._rumble_logged: dict[int, int] = {}
         self._cadence: dict[str, deque[float]] = {}
@@ -157,7 +160,8 @@ class Hub:
         self._zl_state: dict[str, tuple[bool, bool]] = {}
         self._cadence_last: dict[str, float] = {}
         self._paused_links: set[str] = set()
-        self._idle_disconnected: set[str] = set()
+        self._full_release: set[str] = set()
+        self._idle_disconnected: dict[str, float] = {}
         self.controllers: dict[str, LiveController] = {}
         self.hold = HoldExtender(cfg.min_hold_ms / 1000.0)
         self.pad = PadState()
@@ -469,6 +473,9 @@ class Hub:
                     right_stick=StickCalibrator(deadzone=self.cfg.stick_deadzone),
                 )
                 self.controllers[address] = live
+            self._idle_disconnected.pop(guard_key(address), None)
+            live.idle_sleeping = False
+            live.last_activity = None
             live.connected = True
             live.interval_ms = interval_ms
             live.latency = latency
@@ -599,38 +606,46 @@ class Hub:
 
     def poll_idle(self) -> None:
         now = self.clock()
-        slept = []
         with self._lock:
-            for live in self.controllers.values():
-                if not live.connected or live.source != "ble" or live.last_activity is None:
+            for live in list(self.controllers.values()):
+                if (live.source not in {"ble", "winrt"} or live.last_activity is None
+                        or not (live.connected or live.idle_sleeping)
+                        or self.link_paused(live.address)):
                     continue
                 elapsed = now - live.last_activity
                 disconnect = self.cfg.idle_disconnect_minutes
                 sleep = self.cfg.idle_sleep_minutes
                 if disconnect and elapsed >= disconnect * 60:
-                    if not self.link_paused(live.address):
-                        self._idle_disconnected.add(canonical_key(live.address))
-                        self.release_link(live.address)
+                    if live.connected:
+                        self._idle_disconnected[guard_key(live.address)] = now
+                    self.release_link(live.address)
                 elif sleep and elapsed >= sleep * 60 and not live.idle_sleeping:
                     live.idle_sleeping = True
-                    live.has_input = False
-                    live.mouse_held.clear()
-                    released, _ = live.mouse_clicks.edges(set(), {})
-                    slept.append((live.address, released))
-        for address, released in slept:
-            if self.mouse_sink is not None:
-                for name, down in released.items():
-                    self.mouse_sink.button(name, down)
-            self.note(f"{address}: idle sleep")
-        if slept:
-            self._publish(now)
+                    self._idle_disconnected[guard_key(live.address)] = now
+                    self._paused_links.add(live.address)
+                    self.note(f"{live.address}: sleep, releasing Bluetooth until wake")
+                    log.info("%s: idle sleep, dropping Bluetooth", live.address)
+                    if self.on_link_release:
+                        self.on_link_release(live.address)
 
-    def idle_reconnect_allowed(self, address: str, *, sync: bool = False) -> bool:
-        key = canonical_key(address)
+    def idle_reconnect_allowed(self, address: str, *, sync: bool = False,
+                               advertisement: bool = False) -> bool:
+        """Ignore the disconnect advertising burst. A new burst can be a button wake."""
+        key = guard_key(address)
         with self._lock:
-            if sync:
-                self._idle_disconnected.discard(key)
-            return key not in self._idle_disconnected
+            last = self._idle_disconnected.get(key)
+            if last is None:
+                return True
+            if not sync:
+                if not advertisement:
+                    return False
+                now = self.clock()
+                self._idle_disconnected[key] = now
+                if now - last < 3.0:
+                    return False
+            del self._idle_disconnected[key]
+            log.info("Idle reconnect %s: %s", address, "SYNC" if sync else "new advertisement")
+            return True
 
     def link_paused(self, address: str) -> bool:
         """Reconnect is always allowed; this only reports a release in flight."""
@@ -639,17 +654,37 @@ class Hub:
             return address in self._paused_links
 
     def release_link(self, address: str) -> None:
-        """Drop this hand's link now. It is free to come back on its own."""
-
+        """Card Disconnect and idle disconnect reset one session, never the bond."""
         with self._lock:
+            if address in self._full_release:
+                return
+            self._full_release.add(address)
             self._paused_links.add(address)
-        self.note(f"{address}: releasing the link")
+            callback = self.on_link_release
+        self.note(f"{address}: resetting session, button wake and SYNC remain available")
+        if callback:
+            callback(address)
 
     def take_link_release(self, address: str) -> bool:
-        """True once per release request, so the next advert may connect again."""
-
+        """Complete teardown after the transport has stopped this hand's callbacks."""
         with self._lock:
-            return address in self._paused_links and (self._paused_links.discard(address) or True)
+            if address not in self._paused_links:
+                return False
+            self._paused_links.remove(address)
+            live = self.controllers.get(address)
+            if live and live.idle_sleeping and address not in self._full_release:
+                self._idle_disconnected[guard_key(address)] = self.clock()
+            if address in self._full_release:
+                self._full_release.remove(address)
+                for cache in (self._rumble, self._outbox, self._cadence, self._cadence_seen,
+                              self._cadence_last, self._zl_state, self._solo_hold):
+                    cache.pop(address, None)
+                live = self.controllers.get(address)
+                if live is not None and not live.connected:
+                    # Fresh calibration, timing and mouse state on the next attach.
+                    self.controllers.pop(address)
+                log.info("%s: controller session cleared, scanning for wake or SYNC", address)
+            return True
 
     def release_mouse_buttons(self, address: str | None = None) -> None:
         with self._lock:
@@ -676,9 +711,14 @@ class Hub:
             live.mouse_switch = MouseSwitch()
             live.connected = False
             live.has_input = False
-            live.last_activity = None
-            live.idle_sleeping = False
+            self._outbox.pop(address, None)
+            self._rumble.pop(address, None)
+            if not live.idle_sleeping:
+                live.last_activity = None
             live.idle_mouse_position = None
+            live.mouse_tracker = MouseTracker()
+            live.last_mouse = None
+            live.optical_window.clear()
             live.dsu_slot = None
             live.last_buttons = 0
             live.grip_report_state = None
@@ -701,7 +741,7 @@ class Hub:
         )
         with self._lock:
             live = self.controllers.get(address)
-            if live is None or not live.connected:
+            if live is None or not live.connected or address in self._paused_links:
                 return
             if live.model in (Model.LEFT, Model.RIGHT) and len(data) == 63:
                 # In both wireless captures these two status bits cleared
@@ -756,11 +796,6 @@ class Hub:
             )
             if moving or live.last_activity is None:
                 live.last_activity = self.clock()
-                live.idle_sleeping = False
-            if live.idle_sleeping:
-                if self.direct is not None and live.model in (Model.LEFT, Model.RIGHT):
-                    self.direct.send(int(live.model is Model.RIGHT))
-                return
             live.has_input = True
             if self.direct is not None and live.model in (Model.LEFT, Model.RIGHT):
                 right = live.model is Model.RIGHT
@@ -877,6 +912,22 @@ class Hub:
             enabled = self._mouse_active(live)
             delta = live.mouse_tracker.push(sample)
             live.last_mouse = None if delta is None else (delta.dx, delta.dy, delta.lifted, delta.lod)
+            # Bounded diagnostics for this preview. No buttons or screen coordinates.
+            if (self.direct is not None and self.cfg.mouse_target == "game" and enabled
+                    and delta is not None and live.optical_logged < 3000):
+                batch = live.optical_window
+                batch.append(delta)
+                if len(batch) >= 14:
+                    log.info("Optical %s n=%d surface=%d x=%d y=%d travel=%d/%d lod=%04x..%04x quality=%04x..%04x",
+                             live.model.label, len(batch), sum(not d.lifted for d in batch),
+                             sum(d.dx for d in batch), sum(d.dy for d in batch),
+                             sum(abs(d.dx) for d in batch), sum(abs(d.dy) for d in batch),
+                             min(d.lod for d in batch), max(d.lod for d in batch),
+                             min(d.squal for d in batch), max(d.squal for d in batch))
+                    batch.clear()
+                    live.optical_logged += 1
+            else:
+                live.optical_window.clear()
             if (
                 self.direct is not None and self.cfg.mouse_target == "game"
                 and enabled and live.model in (Model.LEFT, Model.RIGHT)
@@ -997,17 +1048,17 @@ class Hub:
     def _feedback_one(self, address: str, kind: str, payload: object) -> None:
         with self._lock:
             self.feedback_log.append((kind, payload))
-            self._outbox.setdefault(address, deque()).append((kind, payload))
+            self._outbox.setdefault(address, deque(maxlen=64)).append((kind, payload))
         wake = self.on_feedback_wake
         if wake is not None:
             wake()
 
     def _feedback_all(self, kind: str, payload: object) -> None:
         with self._lock:
-            addresses = [live.address for live in self.controllers.values()]
+            addresses = [live.address for live in self.controllers.values() if live.connected]
             self.feedback_log.append((kind, payload))
             for address in addresses:
-                self._outbox.setdefault(address, deque()).append((kind, payload))
+                self._outbox.setdefault(address, deque(maxlen=64)).append((kind, payload))
         wake = self.on_feedback_wake
         if wake is not None:
             wake()
@@ -1600,7 +1651,7 @@ class Hub:
                         "address": live.address,
                         "connected": live.connected,
                         "pc_link": live.source in {"ble", "winrt"},
-                        "link_paused": False,
+                        "link_paused": live.address in self._paused_links,
                         "idle_sleeping": live.idle_sleeping,
                         "interval_ms": live.interval_ms,
                         "latency": live.latency,
@@ -1619,7 +1670,7 @@ class Hub:
                         "buttons": live.last_buttons,
                         "battery_mv": live.battery_mv,
                         "charging_state": live.charging_state,
-                        "detail": live.detail,
+                        "detail": "Sleeping" if live.idle_sleeping else live.detail,
                         "mode": self._applied_mode(live),
                         "link_state": "up" if live.connected else "down",
                         "buttons_down": _button_names(live.last_buttons),
