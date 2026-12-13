@@ -2,7 +2,7 @@ name: Linux preview
 on:
   push:
     branches: [preview/linux-0.2.4]
-    paths-ignore: ['.github/workflows/distro-check.yml', '.github/workflows/linux-preview.yml', '.github/workflows/lichii-linux.yml', 'patches/*.patch']
+    paths-ignore: ['.github/workflows/distro-check.yml', '.github/workflows/lichii-linux.yml', 'patches/*.patch']
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
       - name: Native libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y cpio libusb-1.0-0 libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-render-util0 libdbus-1-3 rpm
+          sudo apt-get install -y cpio libusb-1.0-0 libegl1 libgl1 libxkbcommon-x11-0 libxcb-shape0 libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-render-util0 libdbus-1-3 rpm
       - name: Dependencies
         run: python -m pip install ".[gui,dev]" "bleak>=1,<3" "evdev>=1.7,<2" hidapi pyinstaller
       - name: Linux tests
@@ -28,6 +28,7 @@ jobs:
         run: |
           if test -e tests/test_linux.py; then python -m pytest tests/test_linux.py; fi
           python -m joycon2link --help
+          bash -n package/linux/remove-direct.sh
           python package/linux/entry.py --linux-check
       - name: Package
         if: hashFiles('package/linux/build.sh') != ''
@@ -38,3 +39,52 @@ jobs:
           name: JoyCon2Link-Linux-x86_64
           path: out/
           if-no-files-found: error
+  distro:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: ['archlinux:base', 'debian:bookworm', 'fedora:latest']
+    container: ${{ matrix.distro }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: JoyCon2Link-Linux-x86_64
+          path: out
+      - name: Install and check native preview
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: xcb
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS
+          source /etc/os-release
+          launch() {
+            Xvfb :93 -screen 0 1280x800x24 -nolisten tcp &
+            display_pid=$!
+            trap 'kill "$display_pid" 2>/dev/null || true' EXIT
+            export DISPLAY=:93
+            for i in {1..50}; do test -S /tmp/.X11-unix/X93 && break; sleep .1; done
+            "$1" --linux-check
+            timeout 6s "$1" && exit 1 || test "$?" = 124
+          }
+          case "$ID" in
+            arch)
+              pacman -Syu --noconfirm --needed xorg-server-xvfb ttf-dejavu bluez libusb libglvnd libxkbcommon-x11 xcb-util-cursor libxrender libxi fontconfig dbus libxext libsm libx11 libxrandr libxfixes libxcomposite libxcursor libxdamage libxtst tar gzip
+              tar xzf JoyCon2Link-*.tar.gz
+              launch ./JoyCon2Link/JoyCon2Link
+              ;;
+            debian)
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb fonts-dejavu-core ./*.deb
+              ldd /opt/JoyCon2Link/_internal/PySide6/Qt/plugins/platforms/libqxcb.so || true
+              launch joycon2link
+              ;;
+            fedora)
+              dnf -y install xorg-x11-server-Xvfb dejavu-sans-fonts ./*.rpm
+              launch joycon2link
+              ;;
+          esac

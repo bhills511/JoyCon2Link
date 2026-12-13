@@ -12,6 +12,7 @@ unset PYTHONPATH
 mkdir -p out
 cp package/linux/README.md LICENSE NOTICE dist/JoyCon2Link/
 cp patches/*.patch out/
+cp package/linux/remove-direct.sh out/
 dist/JoyCon2Link/JoyCon2Link --linux-check
 dist/JoyCon2Link/JoyCon2Link --help
 tar -C dist -czf out/JoyCon2Link-0.2.4-linux-x86_64.tar.gz JoyCon2Link
@@ -31,10 +32,10 @@ mkdir -p deb/DEBIAN
 cp -a root/. deb/
 cat > deb/DEBIAN/control <<'EOF'
 Package: joycon2link
-Version: 0.2.4~preview1
+Version: 0.2.4~preview2
 Architecture: amd64
 Maintainer: JoyCon2Link contributors
-Depends: libc6 (>= 2.35), libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libusb-1.0-0, libdbus-1-3, bluez
+Depends: libc6 (>= 2.35), libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-shape0, libxcb-icccm4, libxcb-keysyms1, libx11-xcb1, fontconfig, libusb-1.0-0, libdbus-1-3, bluez
 Description: Joy-Con 2 input and motion bridge for Linux (preview)
 EOF
 dpkg-deb --root-owner-group --build deb out/joycon2link_0.2.4~preview1_amd64.deb
@@ -42,11 +43,11 @@ mkdir -p rpm/{RPMS,BUILD,BUILDROOT,SPECS,SOURCES,SRPMS}
 cat > rpm/SPECS/joycon2link.spec <<'EOF'
 Name: joycon2link
 Version: 0.2.4
-Release: 0.preview1
+Release: 0.preview2
 Summary: Joy-Con 2 input and motion bridge
 License: MIT
 AutoReqProv: no
-Requires: glibc >= 2.35, bluez, libusb1, libxkbcommon-x11, xcb-util-cursor, libglvnd-glx, libglvnd-egl
+Requires: glibc >= 2.35, fontconfig, bluez, libusb1, libxkbcommon-x11, xcb-util-cursor, libglvnd-glx, libglvnd-egl
 %global __os_install_post %{nil}
 %global _build_id_links none
 %description
@@ -68,4 +69,4 @@ for tree in deb-check rpm-check; do
   "$tree/opt/JoyCon2Link/JoyCon2Link" --linux-check
 done
 cp package/linux/README.md out/
-(cd out && sha256sum *.tar.gz *.deb *.rpm *.patch > SHA256SUMS)
+(cd out && sha256sum *.tar.gz *.deb *.rpm *.patch *.sh > SHA256SUMS)

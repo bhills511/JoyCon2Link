@@ -18,4 +18,8 @@ On a recent x86-64 distribution use the .deb on Debian/Ubuntu or the .rpm on Fed
 4. For Lichii Direct enable Direct output only with a patched build. The Windows ZIP will not work. The companion source patch ending in 4247156 is for zortos293/Lichii commit 4247156db593be55d982d2fe989cdbe1eaefa2b6. The unsuffixed patch targets build 650. Use a clean tree and run `git apply --check <patch>`, then `git apply <patch>` and build per Lichii's Linux instructions. Apply only one patch. Direct uses localhost ports 26771 and 26772.
 5. A dedicated adapter is optional and experimental. Use only a spare supported USB radio with an available Bluetooth interface and libusb access. Do not detach the built-in Steam Deck radio.
 
+## Remove Direct
+
+For an unmodified emulator, switch off Direct in JC2L and restart both programs. For a separate Direct build, return to your original executable. Keep your user data. If you applied a source patch, run `bash remove-direct.sh /path/to/lichii` from this package directory to check, then repeat with `--apply` as the second argument. Rebuild Lichii afterward. Only exact, reversible patches are accepted.
+
 Configuration and logs live in $XDG_CONFIG_HOME/joycon2link or ~/.config/joycon2link. Use Reporting for test results. Include the distribution, controller models, adapter, timing and whether reconnect worked. Run `./JoyCon2Link --linux-check` from the extracted folder for a basic GUI and module check.
