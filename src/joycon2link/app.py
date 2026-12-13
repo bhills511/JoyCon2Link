@@ -131,6 +131,9 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
 
     watcher = HidWatcher(cfg, hub)
     watcher.start()
+    from joycon2link.input.grip_usb import GripWatcher
+    grip_usb = GripWatcher(hub)
+    grip_usb.start()
 
     async def radio() -> None:
         if cfg.backend in {"auto", "bumble"}:
@@ -171,7 +174,7 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 hub.set_banner("Open Setup to select a different Bluetooth connection.")
                 await stop.wait()
         else:
-            hub.set_dongle("Windows HID only. No Zadig and no Joy-Con 2 radio.")
+            hub.set_dongle("USB grip and gamepads. Bluetooth scanning is off.")
             hub.note("Pair DualShock, Pro, and other pads in Windows Settings.")
             await stop.wait()
 
@@ -180,6 +183,7 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     finally:
         if feedback is not None:
             feedback.close()
+        grip_usb.stop()
         watcher.stop()
         stop.set()
         pump_task.cancel()

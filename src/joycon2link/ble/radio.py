@@ -480,7 +480,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             if info is None:
                 return
             address = str(advertisement.address)
-            if hub.link_paused(address) or not hub.idle_reconnect_allowed(
+            if hub.usb_active(info.model) or hub.link_paused(address) or not hub.idle_reconnect_allowed(
                 address, sync=info.sync_advertisement, advertisement=True
             ):
                 return
@@ -552,7 +552,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             attempt = 0
             handed_to_scan = False
             used_fast_retry = False
-            while not stop.is_set() and not hub.link_paused(address):
+            while not stop.is_set() and not hub.link_paused(address) and not hub.usb_active(model):
                 connection = None
                 first_report = loop.create_future()
                 failed_setup = False

@@ -84,7 +84,7 @@ class SetupWizard(QDialog):
             ("bumble", "Dedicated USB Bluetooth adapter",
              "Lower-latency option for compatible adapters. Requires WinUSB.",
              bool(adapters) or self._choice == "bumble"),
-            ("hid", "Windows gamepads only", "For standard controllers without Joy-Con 2 BLE.", True),
+            ("hid", "USB grip and gamepads", "Use wired Joy-Con 2 input without Bluetooth scanning.", True),
         ):
             button = QRadioButton(f"{label}\n{detail}")
             button.setObjectName("connectionOption")
@@ -366,7 +366,7 @@ def _guide(choice: str) -> str:
         )
     if choice == "hid":
         return (
-            "No Zadig and no Joy-Con 2 radio. Pair each pad in Windows Settings, then "
+            "Connect the grip with a USB data cable. Bluetooth scanning stays off. For other pads, "
             "start this program. DualShock 4, Pro controllers, and similar pads show up "
             "as their own Xbox pad.\n\n"
             "Optional: HidHide can hide the physical pad so a game does not see it twice. "

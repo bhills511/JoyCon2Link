@@ -1,0 +1,43 @@
+from joycon2link.input.grip_usb import common, usb_hand
+from joycon2link.hub import Hub, AppConfig, Model
+from joycon2link.protocol.report import Button
+
+
+def attach(hub, address, side, source):
+    hub.attach(address, side, source=source, interval_ms=None, latency=None,
+               supervision_ms=None, dle_tx_octets=None, mtu=None)
+
+
+def test_only_usb_gamepads():
+    info = dict(vendor_id=0x057e, bus_type=1, interface_number=0, usage_page=1, usage=5)
+    assert usb_hand(dict(info, product_id=0x2067)) == Model.LEFT
+    assert usb_hand(dict(info, product_id=0x2066)) == Model.RIGHT
+    assert usb_hand(dict(info, product_id=0x2068)) is None
+    assert usb_hand(dict(info, product_id=0x2066, bus_type=2)) is None
+    assert common(b'\x05' + bytes(61)) is None
+    assert common(b'\x07' + bytes(63)) is None
+
+
+def test_wired_handoff_keeps_other_side():
+    hub = Hub(AppConfig())
+    releases = []
+    hub.on_link_release = releases.append
+    for side in (Model.LEFT, Model.RIGHT):
+        attach(hub, side.value, side, "ble")
+        hub.on_report(side.value, bytes(63))
+    assert all(c['grip_connection'] == 'Wireless grip' for c in hub.snapshot().controllers)
+    attach(hub, 'USB-left', Model.LEFT, 'usb')
+    assert releases == ['left']
+    assert hub.usb_active(Model.LEFT) and not hub.usb_active(Model.RIGHT)
+    assert hub.controllers['right'].connected
+    assert hub.take_link_release('left')
+    packet = bytearray(64)
+    packet[0] = 5
+    packet[5:9] = int(Button.UP | Button.GL).to_bytes(4, 'little')
+    hub.on_report('USB-left', common(packet))
+    assert hub.controllers['USB-left'].last_buttons == Button.UP | Button.GL
+    assert sum(c['grip_connection'] == 'USB grip' for c in hub.snapshot().controllers) == 1
+    hub.detach('USB-left', 'unplug')
+    assert not hub.usb_active(Model.LEFT)
+    attach(hub, 'left', Model.LEFT, 'ble')
+    assert hub.controllers['left'].connected

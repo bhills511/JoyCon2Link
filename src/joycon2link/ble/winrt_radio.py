@@ -203,7 +203,7 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
         pending.pop(address, None)
         if (
             not stop.is_set() and address not in sessions and not hub.link_paused(address)
-            and hub.idle_reconnect_allowed(address)
+            and not hub.usb_active(model) and hub.idle_reconnect_allowed(address)
         ):
             sessions[address] = asyncio.create_task(run_hand(numeric, address, model))
 
@@ -217,7 +217,7 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
         if not hub.idle_reconnect_allowed(address, sync=bool(info and info.sync_advertisement), advertisement=True):
             return
         model = info.model if info else known.get(address)
-        if model is None or (address not in known and cfg.require_sync and not info.sync_advertisement):
+        if model is None or hub.usb_active(model) or (address not in known and cfg.require_sync and not info.sync_advertisement):
             log_decision(address, details, "waiting for SYNC on unknown controller")
             return
         delay = retry_at.get(address, 0) - loop.time()

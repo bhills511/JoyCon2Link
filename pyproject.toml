@@ -41,4 +41,4 @@ testpaths = ["tests"]
 addopts = "-q"
 
 [tool.setuptools.package-data]
-"joycon2link.ui" = ["tick.svg", "down.svg"]
+"joycon2link.ui" = ["tick.svg", "down.svg", "joycon2link.svg"]

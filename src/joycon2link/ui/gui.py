@@ -143,20 +143,7 @@ QDialog { background: #14171d; }
 
 
 def _app_icon() -> QIcon:
-    pix = QPixmap(64, 64)
-    pix.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pix)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#6cb6ff"))
-    painter.drawRoundedRect(8, 10, 20, 44, 8, 8)
-    painter.setBrush(QColor("#ff7b72"))
-    painter.drawRoundedRect(36, 10, 20, 44, 8, 8)
-    painter.setBrush(QColor("#101114"))
-    painter.drawEllipse(14, 22, 8, 8)
-    painter.drawEllipse(42, 34, 8, 8)
-    painter.end()
-    return QIcon(pix)
+    return QIcon(str(Path(__file__).with_name("joycon2link.svg")))
 
 
 class StickPad(QWidget):
@@ -373,7 +360,7 @@ class ControllerCard(QFrame):
         label = str(info.get("label") or "Controller")
         self.title.setText(label)
         connected = bool(info.get("connected"))
-        state = "connected" if connected else str(info.get("detail") or "down")
+        state = (info.get("grip_connection") or "connected") if connected else str(info.get("detail") or "down")
         self.state.setText(state)
         color = "#7ee0c6" if connected else "#8b93a7"
         if connected and float(info.get("hz") or 0) < 40:
@@ -553,7 +540,7 @@ class _Half(QWidget):
         self.mouse_box.setVisible(bool(self._address))
         self.title.setText(str(info.get("label") or "Joy-Con"))
         connected = bool(info.get("connected"))
-        self.state.setText("connected" if connected else str(info.get("detail") or "down"))
+        self.state.setText((info.get("grip_connection") or "connected") if connected else str(info.get("detail") or "down"))
         interval = info.get("interval_ms")
         iv = f"{interval:.2f} ms" if isinstance(interval, (int, float)) else "—"
         from joycon2link.ui.summary import battery_text
@@ -802,6 +789,9 @@ class SettingsPage(QWidget):
         self.passthrough.setChecked(cfg.recal_passthrough)
         short.addRow("", self.passthrough)
 
+        self.usb_grip = QCheckBox("Prefer USB when the Joy-Con 2 grip is plugged in")
+        self.usb_grip.setChecked(cfg.usb_grip)
+        self.usb_grip.setToolTip("Uses each wired hand as soon as it sends input. Unplug to allow Bluetooth again.")
         self.close_tray = QCheckBox("Close button hides to the tray")
         self.close_tray.setChecked(cfg.close_to_tray)
         self.min_tray = QCheckBox("Minimize hides to the tray")
@@ -915,7 +905,7 @@ class SettingsPage(QWidget):
         self.hotkey.setPlaceholderText("off — example ctrl+alt+j")
         short.addRow("Layout hotkey", self.hotkey)
         flags = QVBoxLayout()
-        for box in (self.close_tray, self.min_tray, self.start_min, self.start_win, self.show_console):
+        for box in (self.usb_grip, self.close_tray, self.min_tray, self.start_min, self.start_win, self.show_console):
             flags.addWidget(box)
         form.addRow("Tray", _wrap(flags))
 
@@ -998,6 +988,7 @@ class SettingsPage(QWidget):
         cfg.recal_hold_s = self.hold.value() / 10.0
         cfg.recal_buttons = str(self.which.currentData())
         cfg.recal_passthrough = self.passthrough.isChecked()
+        cfg.usb_grip = self.usb_grip.isChecked()
         cfg.close_to_tray = self.close_tray.isChecked()
         cfg.minimize_to_tray = self.min_tray.isChecked()
         cfg.start_minimized = self.start_min.isChecked()
