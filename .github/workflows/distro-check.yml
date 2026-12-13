@@ -26,25 +26,34 @@ jobs:
       - name: Install and check native preview
         shell: bash
         env:
-          QT_QPA_PLATFORM: offscreen
+          QT_QPA_PLATFORM: xcb
         run: |
           set -euo pipefail
           cd out
           sha256sum -c SHA256SUMS
           source /etc/os-release
+          launch() {
+            Xvfb :93 -screen 0 1280x800x24 -nolisten tcp &
+            display_pid=$!
+            trap 'kill "$display_pid" 2>/dev/null || true' EXIT
+            export DISPLAY=:93
+            for i in {1..50}; do test -S /tmp/.X11-unix/X93 && break; sleep .1; done
+            "$1" --linux-check
+            timeout 6s "$1" && exit 1 || test "$?" = 124
+          }
           case "$ID" in
             arch)
-              pacman -Syu --noconfirm --needed bluez libusb libglvnd libxkbcommon-x11 xcb-util-cursor libxrender libxi fontconfig dbus libxext libsm libx11 libxrandr libxfixes libxcomposite libxcursor libxdamage libxtst tar gzip
+              pacman -Syu --noconfirm --needed xorg-server-xvfb ttf-dejavu bluez libusb libglvnd libxkbcommon-x11 xcb-util-cursor libxrender libxi fontconfig dbus libxext libsm libx11 libxrandr libxfixes libxcomposite libxcursor libxdamage libxtst tar gzip
               tar xzf JoyCon2Link-*.tar.gz
-              ./JoyCon2Link/JoyCon2Link --linux-check
+              launch ./JoyCon2Link/JoyCon2Link
               ;;
             debian)
               apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y ./*.deb
-              joycon2link --linux-check
+              DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb fonts-dejavu-core ./*.deb
+              launch joycon2link
               ;;
             fedora)
-              dnf -y install ./*.rpm
-              joycon2link --linux-check
+              dnf -y install xorg-x11-server-Xvfb dejavu-sans-fonts ./*.rpm
+              launch joycon2link
               ;;
           esac
