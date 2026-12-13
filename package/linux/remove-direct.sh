@@ -7,10 +7,16 @@ fi
 base=$(cd -- "$(dirname -- "$0")" && pwd -P)
 src=$(cd -- "$1" && pwd -P)
 test -f "$src/src/input_common/drivers/joycon2link.cpp" || { echo 'No Direct source detected.' >&2; exit 1; }
+prefix=$(git -C "$src" rev-parse --show-prefix 2>/dev/null || true)
+apply=(git -C "$src" apply --reverse)
+if [[ -n "$prefix" ]]; then
+  apply=(git -C "$(git -C "$src" rev-parse --show-toplevel)" apply --reverse --directory="${prefix%/}")
+fi
 for patch in "$base"/Lichii-JoyCon2Link-Direct*.patch; do
-  if git -C "$src" apply --reverse --check "$patch" 2>/dev/null; then
+  if "${apply[@]}" --check "$patch" 2>/dev/null; then
     if [[ $# == 2 ]]; then
-      git -C "$src" apply --reverse "$patch"
+      "${apply[@]}" "$patch"
+      test ! -f "$src/src/input_common/drivers/joycon2link.cpp" || { echo "Direct still present. Check your source root." >&2; exit 1; }
       echo 'Direct source changes removed. Rebuild Lichii.'
     else
       echo "Can reverse $(basename "$patch"). Rerun with --apply to remove Direct."
