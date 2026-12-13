@@ -15,13 +15,14 @@ index dc7d8df..903e1d1 100644
  // Callback data consisting of an input type and the equivalent data status
 diff --git a/src/common/joycon2link_optical.h b/src/common/joycon2link_optical.h
 new file mode 100644
-index 0000000..865aa35
+index 0000000..e2ac0fd
 --- /dev/null
 +++ b/src/common/joycon2link_optical.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,139 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +
++#include <algorithm>
 +#include <array>
 +#include <chrono>
 +#include <cstddef>
@@ -76,7 +77,7 @@ index 0000000..865aa35
 +    };
 +    std::scoped_lock lock{mutex};
 +    auto& history = samples[packet[5]];
-+    if (history.size() == 16) {
++    if (history.size() == 64) {
 +        history.pop_front();
 +    }
 +    history.push_back({word(8), word(10), packet[6] != 0, Clock::now(), ++serial});
@@ -88,38 +89,72 @@ index 0000000..865aa35
 +    samples[side].clear();
 +}
 +
-+// Independent cursors prevent one guest session draining another. Coalesce motion
-+// within a stroke, preserving the final position before each lift and the next landing.
-+inline std::optional<Sample> Read(std::size_t side, std::uint64_t* cursor = nullptr) {
++struct Movement {
++    std::uint64_t sequence{};
++    bool on_surface{};
++    bool transition{};
++    int dx{};
++    int dy{};
++    std::int64_t interval_us{};
++    std::int64_t age_us{};
++};
++
++// Peek without consuming. Each guest advances its cursor only when publishing.
++// A stale, disconnected or evicted baseline cannot be used to measure a swipe.
++inline std::optional<Movement> Read(std::size_t side, std::uint64_t cursor) {
++    using namespace std::chrono;
 +    std::scoped_lock lock{mutex};
 +    const auto& history = samples[side];
 +    const auto now = Clock::now();
-+    if (history.empty() || now - history.back().received >= std::chrono::milliseconds{100}) {
-+        if (cursor) {
-+            *cursor = 0;
-+        }
++    constexpr auto freshness = milliseconds{100};
++    if (history.empty() || now - history.back().received >= freshness) {
 +        return std::nullopt;
 +    }
-+    if (!cursor) {
-+        return history.back();
++    const auto& latest = history.back();
++    const auto previous = std::find_if(history.rbegin(), history.rend(), [cursor](const Sample& s) {
++        return s.sequence == cursor;
++    });
++    if (previous == history.rend() || now - previous->received >= freshness) {
++        return Movement{.sequence = latest.sequence,
++                        .on_surface = latest.on_surface,
++                        .transition = true,
++                        .age_us = duration_cast<microseconds>(now - latest.received).count()};
 +    }
-+    const Sample* next = nullptr;
-+    if (*cursor) {
-+        for (const auto& sample : history) {
-+            if (sample.sequence <= *cursor || now - sample.received > std::chrono::milliseconds{32}) {
-+                continue;
++
++    // Publish each lift and landing separately. In particular, keep the first
++    // landing coordinates even if the next push is already queued.
++    const Sample* next = &*previous;
++    for (auto it = previous.base(); it != history.end(); ++it) {
++        if (it->on_surface != previous->on_surface) {
++            // Skip redundant stationary or airborne reports, but deliver
++            // any remaining movement before publishing the lift.
++            if (!previous->on_surface || (next->x == previous->x && next->y == previous->y)) {
++                next = &*it;
 +            }
-+            if (next && next->on_surface != sample.on_surface) {
++            break;
++        }
++        // Keep a reversal as two strokes instead of cancelling the motion.
++        if (it->on_surface && next != &*previous) {
++            const auto reverses = [](int total, int step) {
++                return (total > 0 && step < 0) || (total < 0 && step > 0);
++            };
++            if (reverses(Delta(previous->x, next->x), Delta(next->x, it->x)) ||
++                reverses(Delta(previous->y, next->y), Delta(next->y, it->y))) {
 +                break;
 +            }
-+            next = &sample;
 +        }
++        next = &*it;
 +    }
-+    if (!next) {
-+        next = &history.back();
-+    }
-+    *cursor = next->sequence;
-+    return *next;
++    const bool move = previous->on_surface && next->on_surface;
++    return Movement{
++        .sequence = next->sequence,
++        .on_surface = next->on_surface,
++        .transition = previous->on_surface != next->on_surface,
++        .dx = move ? Delta(previous->x, next->x) : 0,
++        .dy = move ? Delta(previous->y, next->y) : 0,
++        .interval_us = duration_cast<microseconds>(next->received - previous->received).count(),
++        .age_us = duration_cast<microseconds>(now - next->received).count(),
++    };
 +}
 +
 +} // namespace Common::JoyCon2LinkOptical
@@ -276,7 +311,7 @@ index b7f237a..86710e7 100644
      /// the threads that call them. Never held while a device is called or destroyed.
      mutable std::mutex device_mutex;
 diff --git a/src/hid_core/resources/mouse/jcms.cpp b/src/hid_core/resources/mouse/jcms.cpp
-index 9d2a0a4..1d1b3a0 100644
+index 9d2a0a4..2e80482 100644
 --- a/src/hid_core/resources/mouse/jcms.cpp
 +++ b/src/hid_core/resources/mouse/jcms.cpp
 @@ -6,6 +6,7 @@
@@ -287,7 +322,15 @@ index 9d2a0a4..1d1b3a0 100644
  #include "common/logging.h"
  #include "common/settings.h"
  #include "core/core.h"
-@@ -224,6 +225,9 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
+@@ -201,6 +202,7 @@ Result Jcms::SetStarted(u64 aruid, u32 handle, bool started) {
+                  started ? "started" : "stopped", aruid, handle);
+     }
+     if (!started && (handle & 0xff) == 0) {
++        session.optical_cursor[handle >> 8] = 0;
+         session.placed &= static_cast<u8>(~(1u << (handle >> 8)));
+         PublishHostState();
+     }
+@@ -224,6 +226,9 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
      const auto both_hands_button = GetJcmsBothHandsButton();
      const bool both_hands = active && IsJcmsBothHandsHeld(buttons, both_hands_button);
      const bool other_contact = active && buttons.middle != 0;
@@ -297,7 +340,7 @@ index 9d2a0a4..1d1b3a0 100644
      const bool relative = active && (width <= 0 || height <= 0);
      const bool relative_changed = relative != session.relative;
      const auto motion_total = hid_core.GetJoycon2MotionTotal();
-@@ -260,9 +264,37 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
+@@ -260,9 +265,39 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
          auto inputs = session.desktop.Sample(devices->GetMousePosition(), pair_active, active,
                                               other_contact, session.hand, width > 0 ? width : 1920,
                                               height > 0 ? height : 1080, both_hands, motion);
@@ -306,38 +349,40 @@ index 9d2a0a4..1d1b3a0 100644
 -            if (lifted[hand]) {
 -                inputs[0][hand].on_surface = false;
 +            auto& input = inputs[0][hand];
-+            auto& previous = session.optical_position[hand];
++            auto& cursor = session.optical_cursor[hand];
 +            const auto optical = active && p1_started[hand]
-+                                     ? Common::JoyCon2LinkOptical::Read(hand, &session.optical_cursor[hand])
++                                     ? Common::JoyCon2LinkOptical::Read(hand, cursor)
 +                                     : std::nullopt;
 +            if (optical) {
 +                physical_optical[hand] = true;
-+                if (!previous && optical->on_surface && !session.logged_optical[hand]) {
++                if (optical->on_surface && !session.logged_optical[hand]) {
 +                    LOG_INFO(Service_HID, "JCMS physical optical input active for hand={}", hand);
 +                    session.logged_optical[hand] = true;
 +                }
-+                input = {.connected = pair_active, .on_surface = optical->on_surface};
-+                if (optical->on_surface && previous) {
-+                    input.dx = Common::JoyCon2LinkOptical::Delta((*previous)[0], optical->x);
-+                    input.dy = Common::JoyCon2LinkOptical::Delta((*previous)[1], optical->y);
++                input = {.connected = pair_active, .on_surface = optical->on_surface,
++                         .dx = optical->dx, .dy = optical->dy};
++                if (optical->transition || input.dx || input.dy) {
++                    const double rate = optical->interval_us > 0
++                                            ? 1'000'000.0 / optical->interval_us
++                                            : 0.0;
++                    LOG_DEBUG(Service_HID,
++                              "JCMS hand={} surface={} seq={} delta=({},{}) interval_us={} "
++                              "age_us={} counts_per_s=({:.1f},{:.1f}) gyro={:.3f} accel={:.3f}",
++                              hand, input.on_surface, optical->sequence, input.dx, input.dy,
++                              optical->interval_us, optical->age_us, input.dx * rate,
++                              input.dy * rate, controller_motion[hand].gyro.Length(),
++                              controller_motion[hand].accel.Length());
 +                }
-+                if (optical->on_surface != previous.has_value()) {
-+                    LOG_DEBUG(Service_HID, "JCMS hand={} surface={} sequence={}", hand,
-+                              optical->on_surface, optical->sequence);
-+                }
-+                previous = optical->on_surface
-+                               ? std::optional{std::array{optical->x, optical->y}}
-+                               : std::nullopt;
++                cursor = optical->sequence;
 +            } else {
-+                session.optical_cursor[hand] = 0;
-+                previous.reset();
++                cursor = 0;
 +                if (lifted[hand]) {
 +                    input.on_surface = false;
 +                }
              }
          }
          if (lift_changed && (lifted[0] || lifted[1]) && !session.logged_lift) {
-@@ -280,7 +312,8 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
+@@ -280,7 +315,8 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
          }
          session.placed = 0;
          for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
@@ -348,18 +393,10 @@ index 9d2a0a4..1d1b3a0 100644
              }
          }
 diff --git a/src/hid_core/resources/mouse/jcms.h b/src/hid_core/resources/mouse/jcms.h
-index 177cce7..1052e72 100644
+index 177cce7..6596adf 100644
 --- a/src/hid_core/resources/mouse/jcms.h
 +++ b/src/hid_core/resources/mouse/jcms.h
-@@ -253,6 +253,7 @@ private:
-         std::array<s64, 2> motion_seen{};
-         std::array<JcmsLiftDetector, JcmsHandCount> lift_detectors{};
-         std::array<bool, JcmsHandCount> lifted{};
-+        std::array<std::optional<std::array<u16, 2>>, JcmsHandCount> optical_position{};
-         bool logged_lift{};
-         std::optional<s64> paired_contact_since_ns;
-         bool logged_paired_hold{};
-@@ -260,6 +261,8 @@ private:
+@@ -260,6 +260,8 @@ private:
          u8 placed{};
          std::array<bool, JcmsHandCount> logged_sample{};
          std::array<bool, JcmsHandCount> logged_contact{};
@@ -369,7 +406,7 @@ index 177cce7..1052e72 100644
  
      void PublishHostState();
 diff --git a/src/hid_core/resources/mouse/nmouse.cpp b/src/hid_core/resources/mouse/nmouse.cpp
-index d904792..71156c7 100644
+index d904792..78285a4 100644
 --- a/src/hid_core/resources/mouse/nmouse.cpp
 +++ b/src/hid_core/resources/mouse/nmouse.cpp
 @@ -8,6 +8,7 @@
@@ -400,26 +437,27 @@ index d904792..71156c7 100644
      std::array<NmouseWire::DeviceLifo, 2> lifos{};
      bool use_left;
      s64 last_update_ns{};
-+    std::optional<std::array<u16, 2>> optical_position;
++    u64 optical_cursor{};
      bool logged_position_request{};
      bool logged_active{};
      bool logged_movement{};
-@@ -228,7 +239,13 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+@@ -228,7 +239,14 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
      auto& session = *it->second;
      const auto now_ns = hid_core.kernel.System().CoreTiming().GetGlobalTimeNs().count();
      const bool host_active = hid_core.IsNmouseHostActive();
 -    const bool enabled = pair_active && host_active;
-+    if (pair_active && host_active) {
-+        Common::JoyCon2LinkOptical::Request(session.use_left ? 0 : 1);
++    const std::size_t hand = session.use_left ? 0 : 1;
++    const bool active = pair_active && host_active;
++    if (active) {
++        Common::JoyCon2LinkOptical::Request(hand);
 +    }
-+    const auto optical = pair_active && host_active
-+                             ? Common::JoyCon2LinkOptical::Read(session.use_left ? 0 : 1)
-+                             : std::nullopt;
++    const auto optical = active ? Common::JoyCon2LinkOptical::Read(hand, session.optical_cursor)
++                                : std::nullopt;
 +    const bool enabled = pair_active && host_active && (!optical || optical->on_surface);
      const auto* devices = hid_core.GetEmulatedDevices();
      const auto buttons = devices->GetMouseButtons();
      const bool right_click =
-@@ -237,7 +254,7 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+@@ -237,7 +255,7 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
          NmouseWire::GetNpadButtons(buttons.left != 0, right_click, session.use_left);
      const auto physical_buttons =
          enabled ? hid_core.GetEmulatedControllerByIndex(0)->GetNpadButtons().raw : NpadButton::None;
@@ -428,7 +466,7 @@ index d904792..71156c7 100644
      const bool primary = True(pad_buttons & NmouseWire::GetNpadButtons(true, false, session.use_left));
      const bool secondary =
          True(pad_buttons & NmouseWire::GetNpadButtons(false, true, session.use_left));
-@@ -245,10 +262,26 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
+@@ -245,10 +263,18 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
      if (now_ns - session.last_update_ns >= 8'000'000 ||
          enabled != (session.pointer.last.attributes != 0) ||
          (enabled && pointer_buttons != session.pointer.last.buttons)) {
@@ -437,20 +475,12 @@ index d904792..71156c7 100644
 -        const auto sample =
 -            session.pointer.Sample(position.x, position.y, primary, secondary, enabled);
 +        if (optical && enabled) {
-+            const std::array position{optical->x, optical->y};
-+            s32 dx = 0;
-+            s32 dy = 0;
-+            if (session.optical_position) {
-+                dx = Common::JoyCon2LinkOptical::Delta((*session.optical_position)[0], position[0]);
-+                dy = Common::JoyCon2LinkOptical::Delta((*session.optical_position)[1], position[1]);
-+            }
-+            session.pointer.MoveRelative(dx, dy);
-+            session.optical_position = position;
-+        } else if (session.optical_position) {
++            session.pointer.MoveRelative(optical->dx, optical->dy);
++        } else if (session.optical_cursor != 0) {
 +            // Anchor the first desktop sample without moving the guest pointer.
 +            session.pointer.ResetHostPosition();
-+            session.optical_position.reset();
 +        }
++        session.optical_cursor = optical ? optical->sequence : 0;
 +        const auto position = devices->GetMousePosition();
 +        const auto sample = session.pointer.Sample(optical ? 0.0f : position.x,
 +                                                   optical ? 0.0f : position.y,
