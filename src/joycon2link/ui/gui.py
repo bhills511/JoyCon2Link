@@ -1692,11 +1692,36 @@ def run_gui(hub: Hub, stop_event, *, start_worker=None, start_minimized: bool = 
     needs_setup = not skip_setup and not hub.cfg.setup_complete
     if needs_setup:
         hub.set_banner("Open Connection setup to choose a Bluetooth connection or enable Lichii Direct.")
-    if start_worker is not None:
-        start_worker()
-        window.apply_layout_hotkey()
-    if (start_minimized or hub.cfg.start_minimized) and not needs_setup:
-        window.hide()
-    else:
-        window.show()
-    app.exec()
+    # Cyclic destruction of Qt wrappers must not run on a HID worker.
+    import gc
+    automatic = gc.isenabled()
+    collector = QTimer(app)
+    ticks = 0
+
+    def collect_on_gui():
+        nonlocal ticks
+        ticks += 1
+        if ticks % 60 == 0:
+            gc.collect(2)
+        elif gc.get_count()[0] >= gc.get_threshold()[0]:
+            gc.collect(1 if ticks % 5 == 0 else 0)
+
+    if automatic:
+        gc.disable()
+        collector.timeout.connect(collect_on_gui)
+        collector.start(1000)
+    try:
+        if start_worker is not None:
+            start_worker()
+            window.apply_layout_hotkey()
+        if (start_minimized or hub.cfg.start_minimized) and not needs_setup:
+            window.hide()
+        else:
+            window.show()
+        app.exec()
+
+    finally:
+        collector.stop()
+        if automatic:
+            gc.collect()
+            gc.enable()

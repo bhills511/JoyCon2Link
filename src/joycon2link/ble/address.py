@@ -40,6 +40,8 @@ def lookup_keys(text: str) -> tuple[str, ...]:
     """Every form a config table might have used for this device."""
 
     raw = text.strip().lower()
+    if raw in ("usb-left", "usb-right"):
+        return (raw,)
     keys = [raw]
     try:
         mac, kind = split_address(text)
