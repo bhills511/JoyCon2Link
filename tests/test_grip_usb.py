@@ -60,6 +60,9 @@ def test_usb_pending_gates_ble_until_report_or_grace():
     assert not hub.usb_pending(Model.LEFT) and hub.usb_active(Model.LEFT)
     hub.detach('USB-left', 'unplug')
     hub.usb_seen(Model.LEFT, False)
+    assert hub.usb_blocks_ble(Model.LEFT)       # settling: not yet a confirmed unplug
+    now[0] += hub.UNPLUG_SETTLE_S
+    assert hub.poll_unplugged() == [Model.LEFT]
     assert not hub.usb_blocks_ble(Model.LEFT)
 
 

@@ -88,6 +88,7 @@ class GripWatcher:
                     self.readers[side] = reader
                     reader.start()
                 self.sync_presence(seen)
+                self.hub.poll_unplugged()
                 self.hub.usb_scan_finished()
             except Exception:
                 log.exception("Grip USB discovery")

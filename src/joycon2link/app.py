@@ -96,7 +96,7 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                         hub.note(f"virtual pad update failed: {exc}")
                     if server is not None:
                         server.publish(samples)
-                        if samples and not pushed["slots"]:
+                        if samples and len(samples) != pushed["slots"]:
                             log.info("dsu: publishing %d motion slot(s)", len(samples))
                         if not samples and pushed["slots"]:
                             log.info("dsu: no motion slots to publish")

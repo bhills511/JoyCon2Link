@@ -180,6 +180,7 @@ class Hub:
         self._usb_scanned = False
         self._started_at = time.monotonic()
         self._search_until: dict[Model, float] = {}
+        self._unplug_due: dict[Model, float] = {}
         self._rumble: dict[str, tuple[int, float]] = {}
         self._rumble_logged: dict[int, int] = {}
         self._cadence: dict[str, deque[float]] = {}
@@ -524,6 +525,9 @@ class Hub:
 
     USB_GRACE_S = 8.0
     USB_SCAN_WAIT_S = 3.0
+    # A grip that drops and re-enumerates a hand within this window is a
+    # glitch, not an unplug: no wireless search, no Bluetooth race.
+    UNPLUG_SETTLE_S = 1.5
     SEARCH_WINDOW_S = 20.0
 
     def usb_scan_finished(self) -> None:
@@ -561,13 +565,39 @@ class Hub:
             ble = [live.address for live in self.controllers.values()
                    if live.model is model and live.connected and live.source in {"ble", "winrt"}]
         if present and not was:
+            with self._lock:
+                settling = self._unplug_due.pop(model, None) is not None
+            if settling:
+                log.info("%s: back in the USB grip within %.1f s; staying on USB", model.label,
+                         self.UNPLUG_SETTLE_S)
             log.info("%s: in the USB grip (enumerated); choosing USB, holding Bluetooth", model.label)
             for address in ble:
                 self.release_link(address)
             if hold:
                 hold(model)
         elif was and not present:
+            with self._lock:
+                self._unplug_due[model] = self.clock() + self.UNPLUG_SETTLE_S
+            log.info("%s: USB interface gone; confirming the unplug for %.1f s", model.label,
+                     self.UNPLUG_SETTLE_S)
+
+    def poll_unplugged(self) -> list[Model]:
+        """Grip watcher, every pass: confirm unplugs whose settle window ran out."""
+        with self._lock:
+            now = self.clock()
+            due = [m for m, at in self._unplug_due.items() if now >= at]
+            for model in due:
+                self._unplug_due.pop(model, None)
+        if len(due) == 2:
+            log.info("both hands left USB together (grip power or hub reset, or the cable); "
+                     "each hand returns over Bluetooth on its own")
+        for model in due:
             self.usb_unplugged(model)
+        return due
+
+    def usb_settling(self, model: Model) -> bool:
+        with self._lock:
+            return model in self._unplug_due
 
     def usb_unplugged(self, model: Model) -> None:
         """A hand left the grip. Start a wireless search unless the user turned it off."""
@@ -620,7 +650,7 @@ class Hub:
             return self.clock() - since < self.USB_GRACE_S
 
     def usb_blocks_ble(self, model: Model) -> bool:
-        return self.usb_active(model) or self.usb_pending(model)
+        return self.usb_active(model) or self.usb_pending(model) or self.usb_settling(model)
 
     def usb_active(self, model: Model) -> bool:
         with self._lock:

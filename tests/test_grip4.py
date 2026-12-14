@@ -285,9 +285,14 @@ def test_unplug_starts_a_wireless_search_when_on():
     hub = Hub(cfg)
     searched = []
     hub.on_wireless_search = searched.append
+    now = [100.0]
+    hub.clock = lambda: now[0]
     hub._idle_disconnected["c8:91:43:9f:f2:32"] = hub.clock()
     hub.usb_seen(Model.LEFT, True)
     hub.usb_seen(Model.LEFT, False)
+    assert searched == []                            # settle window first
+    now[0] += hub.UNPLUG_SETTLE_S
+    hub.poll_unplugged()
     assert searched == [Model.LEFT]
     assert hub.wireless_search_active(Model.LEFT)
     assert not hub.wireless_search_active(Model.RIGHT)
@@ -299,8 +304,12 @@ def test_unplug_does_not_search_when_off():
     hub = Hub(AppConfig(usb_unplug_search=False))
     searched = []
     hub.on_wireless_search = searched.append
+    now = [100.0]
+    hub.clock = lambda: now[0]
     hub.usb_seen(Model.LEFT, True)
     hub.usb_seen(Model.LEFT, False)
+    now[0] += hub.UNPLUG_SETTLE_S
+    hub.poll_unplugged()
     assert searched == []
     assert not hub.wireless_search_active(Model.LEFT)
 

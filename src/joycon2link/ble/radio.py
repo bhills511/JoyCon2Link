@@ -302,6 +302,79 @@ def setup_retry_delay(delay, failed_setup, used_fast_retry):
     return delay
 
 
+HCI_COMMAND_DISALLOWED = 0x0C
+
+
+def is_command_disallowed(exc: BaseException) -> bool:
+    """The controller refused LE Create Connection: one is already pending."""
+    return (getattr(exc, "error_code", None) == HCI_COMMAND_DISALLOWED
+            or "COMMAND_DISALLOWED" in str(exc) or "COMMAND_DISALLOWED" in repr(exc))
+
+
+async def clear_pending_create(device, address: str) -> bool:
+    """Send LE Create Connection Cancel for a create the host no longer tracks.
+
+    Bumble only cancels a create at the controller on its own timeout. A task
+    cancelled mid-connect leaves the create pending: every later connect gets
+    COMMAND_DISALLOWED, and when the pad next advertises the stale create
+    completes into a link the host does not know (AssertionError in
+    on_le_connection, then 'no connection for handle'), so the pad stops
+    advertising and its direct connects time out.
+    """
+    try:
+        from bumble.hci import HCI_LE_Create_Connection_Cancel_Command
+
+        await asyncio.wait_for(device.send_command(HCI_LE_Create_Connection_Cancel_Command()), 2.0)
+        log.info("%s: cleared a stale LE create connection on the radio", address)
+        return True
+    except Exception as exc:
+        log.info("%s: create-connection cancel not accepted: %r", address, exc)
+        return False
+
+
+async def dial_shielded(device, start, address: str):
+    """Run one connect_le so that cancelling the caller never orphans the create.
+
+    On cancel: ask the controller to cancel the create, let connect_le finish,
+    drop a link that still opened, then re-raise the cancel.
+    """
+    task = asyncio.ensure_future(start())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            try:
+                if getattr(device, "is_le_connecting", False):
+                    await asyncio.wait_for(device.cancel_connection(), 2.0)
+                else:
+                    await clear_pending_create(device, address)
+            except Exception as exc:
+                log.info("%s: connect cancel not confirmed: %r", address, exc)
+            connection = None
+            try:
+                connection = await asyncio.wait_for(asyncio.shield(task), 3.0)
+            except BaseException:
+                pass
+            if connection is not None:
+                log.info("%s: link opened while cancelling; dropping it", address)
+                await disconnect_link(connection, address)
+        raise
+
+
+def plan_usb_hold(guards, guard_models, dialing, live_keys, model):
+    """Which reconnect loops of this hand to cancel now and which to let finish.
+
+    Loops inside connect_le are deferred: they stop on their own when the
+    attempt returns. Loops with a live session are left to release_link.
+    """
+    cancel, defer = [], []
+    for key, task in guards.items():
+        if guard_models.get(key) is not model or task.done() or key in live_keys:
+            continue
+        (defer if key in dialing else cancel).append(key)
+    return cancel, defer
+
+
 def should_retire(failures: int, limit: int = MAX_CONNECT_FAILURES) -> bool:
     return failures >= max(1, limit)
 
@@ -470,16 +543,21 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             release_session, hub, guards, busy, address
         )
         guard_models: dict[str, Model] = {}
+        dialing: set[str] = set()  # guard keys inside connect_le right now
 
         def hold_model(model: Model) -> None:
-            """The USB grip owns this hand: stop its reconnect loops now."""
-            for key, task in list(guards.items()):
-                if guard_models.get(key) is model and not task.done() and not any(
-                    live.connected and guard_key(live.address) == key
-                    for live in hub.controllers.values()
-                ):
-                    log.info("%s: USB grip owns the hand; cancelling its Bluetooth reconnect", key)
-                    task.cancel()
+            """The USB grip owns this hand: stop its reconnect loops.
+
+            A loop that is mid connect is never cancelled (that orphans the
+            controller's create); it stops itself when the attempt returns.
+            """
+            live_keys = {guard_key(live.address) for live in hub.controllers.values() if live.connected}
+            cancel, defer = plan_usb_hold(guards, guard_models, dialing, live_keys, model)
+            for key in defer:
+                log.info("%s: USB grip owns the hand; stopping after the connect in flight", key)
+            for key in cancel:
+                log.info("%s: USB grip owns the hand; cancelling its Bluetooth reconnect", key)
+                guards[key].cancel()
 
         hub.on_usb_hold = lambda model: loop.call_soon_threadsafe(hold_model, model)
 
@@ -567,7 +645,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             used_fast_retry = False
             guard_models[guard_key(address)] = model
             while not stop.is_set() and not hub.link_paused(address) and not hub.usb_active(model):
-                if hub.usb_pending(model) or hub.usb_scan_pending():
+                if hub.usb_pending(model) or hub.usb_scan_pending() or hub.usb_settling(model):
                     # Grip just powered the hand over USB. Wait for its first
                     # report instead of racing it for the radio.
                     await asyncio.sleep(.25)
@@ -625,12 +703,16 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                                     "reconnect %s %s: %g ms, another controller is already linked",
                                     model.label, address, interval,
                                 )
-                            connection = await device.connect_le(
-                                peer,
-                                connection_parameters_preferences={HCI_LE_1M_PHY: preferences(interval)},
-                                own_address_type=OwnAddressType.PUBLIC,
-                                timeout=timeout,
-                            )
+                            dialing.add(guard_key(address))
+                            try:
+                                connection = await dial_shielded(device, lambda: device.connect_le(
+                                    peer,
+                                    connection_parameters_preferences={HCI_LE_1M_PHY: preferences(interval)},
+                                    own_address_type=OwnAddressType.PUBLIC,
+                                    timeout=timeout,
+                                ), address)
+                            finally:
+                                dialing.discard(guard_key(address))
                             token = spacing.opened(address, loop.time())
                         finally:
                             try:
@@ -640,6 +722,13 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                             # Let Bumble finish tearing the failed attempt down
                             # before the next one claims the radio.
                             await asyncio.sleep(0)
+                    if hub.usb_blocks_ble(model):
+                        log.info("reconnect %s %s: USB grip took the hand during the connect; dropping the link",
+                                 model.label, address)
+                        spacing.ended(token)
+                        await disconnect_link(connection, address)
+                        connection = None
+                        break
                     hub.set_link_state(address, "waiting for input")
                     hub.note(f"reconnect {model.label} {address}: link open")
                     log.info("reconnect %s %s: link open", model.label, address)
@@ -668,6 +757,15 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                 except Exception as exc:
                     attempt += 1
                     if hub.link_paused(address):
+                        break
+                    if is_command_disallowed(exc):
+                        # A create is stuck on the controller. Clear it instead
+                        # of burning the retry budget against it.
+                        await clear_pending_create(device, address)
+                        if attempt <= 3:
+                            attempt -= 1
+                    if hub.usb_blocks_ble(model):
+                        log.info("reconnect %s %s: USB grip owns the hand; stopping", model.label, address)
                         break
                     if should_retire(attempt):
                         hub.note(
