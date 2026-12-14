@@ -31,6 +31,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 TASK_FULL = r"\JoyCon2Link\HidHide helper"
+HELPER_VERSION = 2   # 2: release_vendor without the broken regex, dry-run actions
 JOYCON_PATTERN = re.compile(
     r"VID_057E&PID_(2066|2067|2069|2073)|VID&0002057E_PID&(2066|2067|2069|2073)", re.I
 )
@@ -95,6 +96,8 @@ class HidHideManager:
         self.on_status = None
         self.update_needed = False
         self.vendor_status = ""
+        self.setup_runs = 0          # bumped when the one-time setup finished ok
+        self.helper_version = 0
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
 
@@ -187,6 +190,7 @@ class HidHideManager:
             return False
         self.applied = True
         self.hidden = hidden
+        self._note_helper(message)
         if hidden:
             self._set_status(f"hidden from other apps ({len(hidden)} Joy-Con node(s); {reason})")
         else:
@@ -228,6 +232,17 @@ class HidHideManager:
         except Exception:
             log.exception("Joy-Con hiding: restore on exit failed")
 
+    def _note_helper(self, message: str) -> None:
+        found = re.search(r"helper version (\d+)", message or "")
+        version = int(found.group(1)) if found else 1
+        self.helper_version = version
+        if version < HELPER_VERSION and not self.update_needed:
+            self.update_needed = True
+            log.info("Joy-Con hiding: the installed helper is older than this version; run "
+                     "Settings > General > Set up hiding once to update it")
+        elif version >= HELPER_VERSION:
+            self.update_needed = False
+
     def release_vendor(self, product: int) -> bool:
         # Ask the helper to restart one hand's Joy-Con vendor interface (MI_01) so a program
         # that grabbed it first lets go. Only with hiding on; never touches the HID interface.
@@ -239,7 +254,10 @@ class HidHideManager:
             self.vendor_status = blocked
             return False
         ok, message, _ = self.request("release_vendor", products=[int(product)])
-        if not ok and "unknown action" in message:
+        if ok:
+            self._note_helper(message)
+        if not ok and ("unknown action" in message or "Unrecognized escape" in message
+                       or "helper failed: parsing" in message):
             self.update_needed = True
             self.vendor_status = ("helper update needed (Settings > General > Set up hiding, asks for admin once)")
         else:
@@ -301,6 +319,7 @@ class HidHideManager:
                 text = out.read_text(encoding="utf-8-sig", errors="replace").strip()
                 if text == "ok":
                     self.update_needed = False
+                    self.setup_runs += 1
                     return "Hiding is set up. JoyCon2Link can now hide the Joy-Cons without asking again."
                 return f"Setup failed: {text}"
             self.sleep(0.5)

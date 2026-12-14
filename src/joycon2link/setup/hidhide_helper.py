@@ -9,7 +9,7 @@ one-time elevated setup installs:
   privileges for the current user, started on demand with schtasks /run.
 
 The helper takes one request from %LOCALAPPDATA%\JoyCon2Link\hidhide\request.json
-(apply, restore, release_vendor or dryrun), validates it, and writes result.json. What it
+(apply, restore, release_vendor, dryrun, dryrun_release or dryrun_scripts), validates it, and writes result.json. What it
 changed is kept in %ProgramData%\JoyCon2Link\hidhide-saved.json so a crash can
 be undone on the next start. It only ever hides Nintendo Switch 2 controller
 HID nodes and only allow-lists JoyCon2Link.exe (or python.exe for source runs).
@@ -24,6 +24,30 @@ $saved = Join-Path $saveDir 'hidhide-saved.json'
 $reqPath = Join-Path $StateDir 'request.json'
 $resPath = Join-Path $StateDir 'result.json'
 $pattern = '(?i)(VID_057E&PID_(2066|2067|2069|2073))|(VID&0002057E_PID&(2066|2067|2069|2073))'
+$vendorPrefix = 'USB\VID_057E&PID_'
+$vendorMid = '&MI_01\'
+$helperVersion = 2
+function Get-VendorPid($instanceId) {
+  # Joy-Con vendor interface (MI_01) instance id -> product id, else $null. Plain string
+  # comparison, no regex, so no backslash escaping can go wrong.
+  $id = [string]$instanceId
+  if (-not $id.StartsWith($vendorPrefix, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+  $rest = $id.Substring($vendorPrefix.Length)
+  $at = $rest.IndexOf($vendorMid, [StringComparison]::OrdinalIgnoreCase)
+  if ($at -lt 0) { return $null }
+  $hex = $rest.Substring(0, $at)
+  if ($hex -notmatch '^[0-9A-Fa-f]{4}$') { return $null }
+  return [Convert]::ToInt32($hex, 16)
+}
+function Get-VendorTargets($products) {
+  $allowed = @(0x2066, 0x2067, 0x2069, 0x2073)
+  $want = @($products | ForEach-Object { [int]$_ } | Where-Object { $allowed -contains $_ })
+  $found = @()
+  foreach ($d in @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue)) {
+    $pid_ = Get-VendorPid $d.InstanceId
+    if (($null -ne $pid_) -and ($want -contains $pid_)) { $found += [string]$d.InstanceId } }
+  return $found
+}
 function Write-Result($ok, $msg, $hidden, $id, $cloak) {
   $o = [ordered]@{ id = $id; ok = [bool]$ok; message = $msg; hidden = @($hidden); cloak = $cloak; time = (Get-Date).ToString('o') }
   $o | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -LiteralPath $resPath
@@ -46,7 +70,9 @@ try {
   $cloakNow = ((Invoke-Cli @('--cloak-state')) -join '').Trim()
   switch ([string]$req.action) {
     'dryrun' {
-      Write-Result $true 'dry run' (Get-Targets) $id $cloakNow
+      $all = @()
+      foreach ($p in 0x2066, 0x2067, 0x2069, 0x2073) { $all += @(Get-VendorTargets @($p)) }
+      Write-Result $true ("dry run; helper version " + $helperVersion + "; vendor nodes: " + ($all -join ' | ')) (Get-Targets) $id $cloakNow
     }
     'apply' {
       $exe = [string]$req.exe
@@ -75,7 +101,7 @@ try {
       Invoke-Cli @('--cloak-on') | Out-Null
       $state | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -LiteralPath $saved
       if ($req.restart_new -and $new.Count) { foreach ($p in $new) { & pnputil.exe /restart-device "$p" | Out-Null } }
-      Write-Result $true ("hiding {0} Joy-Con HID node(s), {1} newly hidden" -f $targets.Count, $new.Count) $targets $id '--cloak-on'
+      Write-Result $true ("hiding {0} Joy-Con HID node(s), {1} newly hidden; helper version {2}" -f $targets.Count, $new.Count, $helperVersion) $targets $id '--cloak-on'
     }
     'restore' {
       if (-not (Test-Path -LiteralPath $saved)) { Write-Result $true 'nothing to restore' @() $id $cloakNow; exit 0 }
@@ -89,15 +115,20 @@ try {
     'release_vendor' {
       # Restart only the Joy-Con vendor (MI_01, WinUSB) interface of the named hand so a program
       # that grabbed it first lets go. Not a driver change; the HID interface is untouched.
-      $allowed = @(0x2066, 0x2067, 0x2069, 0x2073)
-      $want = @($req.products | ForEach-Object { [int]$_ } | Where-Object { $allowed -contains $_ })
+      $targets = @(Get-VendorTargets $req.products)
       $n = 0; $bad = 0
-      foreach ($d in @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue)) {
-        if ($d.InstanceId -match '^USB\VID_057E&PID_([0-9A-Fa-f]{4})&MI_01\') {
-          if ($want -contains [Convert]::ToInt32($Matches[1], 16)) {
-            & pnputil.exe /restart-device "$($d.InstanceId)" 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) { $n++ } else { $bad++ } } } }
-      Write-Result (($n -gt 0) -and ($bad -eq 0)) ("restarted {0} Joy-Con vendor interface(s), {1} failed" -f $n, $bad) @() $id $cloakNow
+      foreach ($t in $targets) {
+        & pnputil.exe /restart-device "$t" 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $n++ } else { $bad++ } }
+      Write-Result (($n -gt 0) -and ($bad -eq 0)) ("restarted {0} Joy-Con vendor interface(s), {1} failed; helper version {2}" -f $n, $bad, $helperVersion) $targets $id $cloakNow
+    }
+    'dryrun_release' {
+      # Same matching as release_vendor, but nothing is restarted.
+      $targets = @(Get-VendorTargets $req.products)
+      Write-Result $true ("dry run: {0} Joy-Con vendor interface(s) would be restarted; helper version {1}" -f $targets.Count, $helperVersion) $targets $id $cloakNow
+    }
+    'dryrun_scripts' {
+      Write-Result $true ("helper version " + $helperVersion) @() $id $cloakNow
     }
     default { Write-Result $false ("unknown action " + $req.action) @() $id $cloakNow; exit 4 }
   }

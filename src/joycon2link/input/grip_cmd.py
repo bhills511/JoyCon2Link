@@ -113,6 +113,9 @@ class GripBulk:
 
     RELEASE_COOLDOWN_S = 60.0
     RELEASE_MAX = 3
+    # The helper could not even try (old helper, helper error, no answer): that is not a
+    # spent attempt. Ask again soon, so a re-run setup takes effect within seconds.
+    RELEASE_RETRY_S = 3.0
     REOPEN_POLLS = 40
     REOPEN_POLL_S = 0.05
 
@@ -131,6 +134,10 @@ class GripBulk:
         self._select_calls: dict[Model, int] = {}
         self._released_at: dict[Model, float] = {}
         self._released_n: dict[Model, int] = {}
+        self._release_wait: dict[Model, float] = {}
+        self.fresh: set[Model] = set()          # links opened after another program was released
+        self.init_sent: set[Model] = set()
+        self.on_release_result = None           # optional callable() -> release outcome text
 
     # ---- libusb ---------------------------------------------------------
     def _usb(self):
@@ -195,31 +202,50 @@ class GripBulk:
                     return False, self.status[side]
             self._links[side] = handle
             self.led_sent.pop(side, None)
+            self.init_sent.discard(side)
             self.status[side] = "open"
             return True, "open"
+
+    def reset_release(self, side: Model | None = None) -> None:
+        """Forget release attempts (hand re-docked, or setup was re-run)."""
+        with self._lock:
+            sides = list(self._released_at) + list(self._released_n) if side is None else [side]
+            for s in set(sides):
+                self._released_at.pop(s, None)
+                self._released_n.pop(s, None)
+                self._release_wait.pop(s, None)
 
     def _after_busy(self, side: Model, exc: BaseException):
         """Another program holds the interface: maybe ask the helper to release it."""
         release = self.release
         now = self.clock()
         if (release is None or self._released_n.get(side, 0) >= self.RELEASE_MAX
-                or now - self._released_at.get(side, -1e9) < self.RELEASE_COOLDOWN_S):
+                or now - self._released_at.get(side, -1e9) < self._release_wait.get(side, self.RELEASE_COOLDOWN_S)):
             return None
         self._released_at[side] = now
-        self._released_n[side] = self._released_n.get(side, 0) + 1
         log.info("USB %s: vendor interface held by another app; asking the helper to release it", side.value)
         try:
-            if not release(side):
-                return None
+            released = bool(release(side))
         except Exception:
             log.exception("USB %s: release request failed", side.value)
+            released = False
+        if released:
+            self._released_n[side] = self._released_n.get(side, 0) + 1
+            self._release_wait[side] = self.RELEASE_COOLDOWN_S
+        else:
+            # Nothing was restarted: do not spend one of the attempts, retry soon.
+            self._release_wait[side] = self.RELEASE_RETRY_S
             return None
         for _ in range(self.REOPEN_POLLS):
             self.sleep(self.REOPEN_POLL_S)
             try:
-                return self._try_open(side)
+                handle = self._try_open(side)
+                self.fresh.add(side)
+                return handle
             except Exception:
                 continue
+        log.info("USB %s: released, but the vendor interface did not open within %.0f s", side.value,
+                 self.REOPEN_POLLS * self.REOPEN_POLL_S)
         return None
 
     def close(self, side: Model) -> None:
@@ -227,6 +253,8 @@ class GripBulk:
             handle = self._links.pop(side, None)
             self.led_sent.pop(side, None)
             self._select_calls.pop(side, None)
+            self.fresh.discard(side)
+            self.init_sent.discard(side)
             if handle is not None:
                 for step in (lambda: handle.releaseInterface(BULK_INTERFACE), handle.close):
                     try:
@@ -280,6 +308,20 @@ class GripBulk:
                 payloads.append(start_output())
             result = self._write(side, payloads)
             return "sent select-0x05 and feature enable" + (" and start-output" if calls >= 1 else "") if result == "sent" else result
+
+    def init_hand(self, side: Model) -> str:
+        """Bring a hand that another program initialised under JoyCon2Link's own control:
+        feature select/enable, select report 0x05, start output (the reference USB init)."""
+        with self._lock:
+            ok, text = self.open(side)
+            if not ok:
+                return text
+            result = self._write(side, [*command_list(), start_output()])
+            if result != "sent":
+                return result
+            self.init_sent.add(side)
+            self.fresh.discard(side)
+            return "sent select-0x05, feature enable and start-output"
 
     def set_led(self, side: Model, mask: int) -> str:
         with self._lock:

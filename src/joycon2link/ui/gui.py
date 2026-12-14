@@ -964,7 +964,7 @@ class SettingsPage(QWidget):
         cloak = getattr(self.hub, "cloak", None)
         text = "Joy-Con hiding: " + (cloak.status if cloak is not None else "starts with the controller session")
         if cloak is not None and getattr(cloak, "update_needed", False):
-            text += ". USB commands: " + cloak.vendor_status.replace("helper update needed", "setup needed (helper update)")
+            text += ". USB commands: setup needed (helper update) - click Set up hiding once more, asks for admin once"
         bulk = getattr(self.hub, "usb_cmd_status", None) or {}
         if bulk:
             text += ". USB grip commands: " + ", ".join(f"{side} {state or '...'}" for side, state in sorted(bulk.items()))

@@ -136,8 +136,16 @@ def test_release_is_limited_by_cooldown_and_count():
     b = bulk(world, release=lambda side: asked.append(side) or False, clock=lambda: now[0])
     b.open(Model.LEFT)
     b.open(Model.LEFT)
-    assert len(asked) == 1                      # cooldown
+    assert len(asked) == 1                      # retry delay
+    # Grip 8: a release the helper could not do does not spend the budget ...
     for _ in range(5):
+        now[0] += b.RELEASE_RETRY_S + 1
+        b.open(Model.LEFT)
+    assert len(asked) == 6
+    # ... but a release that happened is capped
+    asked.clear()
+    b = bulk(world, release=lambda side: asked.append(side) or True, clock=lambda: now[0])
+    for _ in range(6):
         now[0] += b.RELEASE_COOLDOWN_S + 1
         b.open(Model.LEFT)
     assert len(asked) == b.RELEASE_MAX

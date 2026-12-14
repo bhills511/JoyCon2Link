@@ -69,6 +69,7 @@ class GripWatcher:
         self._led_fail = {}
         self._led_next = {}
         self._said = {}
+        self._setup_runs = None
 
     def start(self):
         self.thread.start()
@@ -124,6 +125,7 @@ class GripWatcher:
             self.mode.pop(side, None)
             self._switch.pop(side, None)
             self.bulk.close(side)
+            self.bulk.reset_release(side)
             self._led_want.pop(side, None)
             self._led_fail.pop(side, None)
             self._led_next.pop(side, None)
@@ -179,6 +181,14 @@ class GripWatcher:
 
     def _bulk_loop(self):
         while not self.stop_event.wait(LED_TICK_S):
+            runs = getattr(getattr(self.hub, "cloak", None), "setup_runs", None)
+            if runs is not None:
+                if self._setup_runs is not None and runs != self._setup_runs:
+                    log.info("Hiding setup finished; USB vendor interface release will be tried again")
+                    self.bulk.reset_release()
+                    self._led_next.clear()
+                    self._led_fail.clear()
+                self._setup_runs = runs
             for side in list(self.present):
                 try:
                     self._service(side)
@@ -205,6 +215,16 @@ class GripWatcher:
                 return
             self._led_fail.pop(side, None)
             self._say(side, "vendor interface open (held while docked)")
+        if side in self.bulk.fresh and side not in self.bulk.init_sent:
+            # Another program had initialised the hand and was just released: put the
+            # hand under JoyCon2Link's own init so 0x05 (motion) keeps flowing.
+            result = self.bulk.init_hand(side)
+            if result.startswith("sent"):
+                log.info("USB %s: initialised over USB by JoyCon2Link (%s)", side.value, result)
+            else:
+                self._schedule_retry(side, now)
+                self._say(side, "USB init not sent: " + result)
+                return
         want = self._led_want.get(side)
         if want is None and addr in self.hub.controllers:
             want = self.hub.led_mask_for(addr)
