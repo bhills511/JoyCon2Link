@@ -411,7 +411,8 @@ async def _session(
     assert_no_pairing_write,
 ) -> None:
     from joycon2link.protocol.commands import enable_grip_buttons
-    from joycon2link.protocol.ids import Model
+    from joycon2link.protocol.ids import Model, vibration_uuid
+    from joycon2link.protocol.rumble import amplitude_from_byte, encode_rumble_packet, rumble_steps
 
     device = await bluetooth_device.from_bluetooth_address_async(numeric)
     if device is None:
@@ -594,7 +595,7 @@ async def _session(
                         continue
                     if kind != "rumble" or vib is None:
                         continue
-                    if payload == "mouse_toggle":
+                    if isinstance(payload, str):
                         start = asyncio.get_running_loop().time()
                         for at, amplitude in rumble_steps(payload):
                             await asyncio.sleep(max(0.0, start + at - asyncio.get_running_loop().time()))
@@ -604,7 +605,7 @@ async def _session(
                             try:
                                 await asyncio.wait_for(vib.write_value_async(writer.detach_buffer()), 1.0)
                             except Exception as exc:
-                                log.info("winrt: %s mouse feedback write failed (%s)", address, exc)
+                                log.info("winrt: %s rumble pattern write failed (%s)", address, exc)
                                 break
                         continue
                     level = int(payload) if isinstance(payload, (int, float)) else 0
