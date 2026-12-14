@@ -469,6 +469,19 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
         hub.on_link_release = lambda address: loop.call_soon_threadsafe(
             release_session, hub, guards, busy, address
         )
+        guard_models: dict[str, Model] = {}
+
+        def hold_model(model: Model) -> None:
+            """The USB grip owns this hand: stop its reconnect loops now."""
+            for key, task in list(guards.items()):
+                if guard_models.get(key) is model and not task.done() and not any(
+                    live.connected and guard_key(live.address) == key
+                    for live in hub.controllers.values()
+                ):
+                    log.info("%s: USB grip owns the hand; cancelling its Bluetooth reconnect", key)
+                    task.cancel()
+
+        hub.on_usb_hold = lambda model: loop.call_soon_threadsafe(hold_model, model)
 
         def on_advertisement(advertisement) -> None:
             if stop.is_set() or not advertisement.is_connectable:
@@ -552,8 +565,9 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             attempt = 0
             handed_to_scan = False
             used_fast_retry = False
+            guard_models[guard_key(address)] = model
             while not stop.is_set() and not hub.link_paused(address) and not hub.usb_active(model):
-                if hub.usb_pending(model):
+                if hub.usb_pending(model) or hub.usb_scan_pending():
                     # Grip just powered the hand over USB. Wait for its first
                     # report instead of racing it for the radio.
                     await asyncio.sleep(.25)
@@ -1097,33 +1111,47 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
 
         from joycon2link.ble.address import guard_key, lookup_keys, remembered_peers
 
-        peers, skipped = remembered_peers(dict(cfg.remembered))
-        for note in skipped:
-            hub.note(f"skipping remembered entry ({note})")
-        known = {key for item in cfg.known_addresses for key in lookup_keys(item)}
-        for mac, kind, model_name in peers:
-            if known and not known.intersection(lookup_keys(mac)):
-                continue
-            if guard_key(mac) in busy:
-                continue
-            try:
-                remembered_model = Model(model_name)
-                address_type = (
-                    Address.PUBLIC_DEVICE_ADDRESS
-                    if kind == "public"
-                    else Address.RANDOM_DEVICE_ADDRESS
-                )
-                peer = Address(mac, address_type)
-            except Exception as exc:
-                hub.note(f"skipping remembered {mac}: {exc}")
-                continue
-            label = str(peer)
-            hub.note(f"reconnecting remembered {remembered_model.label} {label}")
-            hub.set_link_state(label, "reconnecting (0)")
-            track_guard(guards, busy, label, asyncio.create_task(
-                _connect_guard(peer, label, remembered_model),
-                name=f"joycon-remembered-{mac}",
-            ))
+        def spawn_remembered(only: Model | None = None) -> None:
+            peers, skipped = remembered_peers(dict(cfg.remembered))
+            if only is None:
+                for note in skipped:
+                    hub.note(f"skipping remembered entry ({note})")
+            known = {key for item in cfg.known_addresses for key in lookup_keys(item)}
+            for mac, kind, model_name in peers:
+                if known and not known.intersection(lookup_keys(mac)):
+                    continue
+                if guard_key(mac) in busy:
+                    continue
+                try:
+                    remembered_model = Model(model_name)
+                    if only is not None and remembered_model is not only:
+                        continue
+                    address_type = (
+                        Address.PUBLIC_DEVICE_ADDRESS
+                        if kind == "public"
+                        else Address.RANDOM_DEVICE_ADDRESS
+                    )
+                    peer = Address(mac, address_type)
+                except Exception as exc:
+                    hub.note(f"skipping remembered {mac}: {exc}")
+                    continue
+                label = str(peer)
+                hub.note(f"reconnecting remembered {remembered_model.label} {label}")
+                hub.set_link_state(label, "reconnecting (0)")
+                track_guard(guards, busy, label, asyncio.create_task(
+                    _connect_guard(peer, label, remembered_model),
+                    name=f"joycon-remembered-{mac}",
+                ))
+
+        def search_model(model: Model) -> None:
+            """The hand left the USB grip: reconnect to it without waiting for a button."""
+            if stop.is_set() or hub.usb_blocks_ble(model):
+                return
+            log.info("%s: wireless search after USB unplug", model.label)
+            spawn_remembered(model)
+
+        hub.on_wireless_search = lambda model: loop.call_soon_threadsafe(search_model, model)
+        spawn_remembered()
         try:
             while not stop.is_set():
                 try:
@@ -1146,6 +1174,8 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
         finally:
             hub.on_feedback_wake = None
             hub.on_link_release = None
+            hub.on_usb_hold = None
+            hub.on_wireless_search = None
             pending = [*guards.values(), *claim_tasks]
             if pending:
                 _, remaining = await asyncio.wait(pending, timeout=2.2)

@@ -145,6 +145,26 @@ class Snapshot:
     notice: str = ""
 
 
+def choose_transport(usb_present: bool, usb_streaming: bool, ble_connected: bool,
+                     ble_seated: bool) -> str:
+    """Pick the link for one hand from what is observable.
+
+    usb_present: its USB HID interface is enumerated (hand is in a powered grip).
+    usb_streaming: USB has delivered input. ble_seated: a wireless report carried
+    the "seated in the grip" rail status.
+    "usb" and "usb-pending" mean use USB and hold Bluetooth, "wireless-seated"
+    is a hand in the grip that is not on USB (grip not cabled to the PC),
+    "wireless" is a free hand, "none" is not connected.
+    """
+    if usb_streaming:
+        return "usb"
+    if usb_present:
+        return "usb-pending"
+    if ble_connected:
+        return "wireless-seated" if ble_seated else "wireless"
+    return "none"
+
+
 class Hub:
     def __init__(self, cfg: AppConfig, *, direct: LichiiDirect | None = None) -> None:
         self.direct = direct
@@ -153,6 +173,13 @@ class Hub:
         self.mode_gesture = ModeGesture(cfg.mode_hold_s, cfg.mode_hold_buttons)
         self.on_link_resume = None
         self.on_link_release = None
+        # Radio hooks: stop reconnecting a hand the USB grip now owns, and start
+        # a wireless search for a hand that left the grip. Set by the transport.
+        self.on_usb_hold = None
+        self.on_wireless_search = None
+        self._usb_scanned = False
+        self._started_at = time.monotonic()
+        self._search_until: dict[Model, float] = {}
         self._rumble: dict[str, tuple[int, float]] = {}
         self._rumble_logged: dict[int, int] = {}
         self._cadence: dict[str, deque[float]] = {}
@@ -496,19 +523,86 @@ class Hub:
         self.refresh_leds()
 
     USB_GRACE_S = 8.0
+    USB_SCAN_WAIT_S = 3.0
+    SEARCH_WINDOW_S = 20.0
+
+    def usb_scan_finished(self) -> None:
+        """Grip watcher: the first USB enumeration pass is done."""
+        with self._lock:
+            if not self._usb_scanned:
+                self._usb_scanned = True
+                log.info("USB grip scan done; hand locations: %s", self.locations_text())
+
+    def usb_scan_pending(self) -> bool:
+        """True during startup until the first USB pass has run (bounded).
+
+        The radio waits on this before its first direct connect, so a hand that
+        is already seated in the grip is not dialled over Bluetooth.
+        """
+        with self._lock:
+            if self._usb_scanned or not self.cfg.usb_grip:
+                return False
+            return self.clock() - self._started_at < self.USB_SCAN_WAIT_S
 
     def usb_seen(self, model: Model, present: bool) -> None:
         """Grip watcher: a USB HID interface for this hand is (not) enumerated.
 
-        Enumeration comes before the first 0x05 report. During that gap the
+        Enumeration comes before the first input report. During that gap the
         controller is on USB power and has dropped BLE, so a BLE reconnect or
         pairing claim only fights the grip for the radio.
         """
         with self._lock:
+            was = model in self._usb_first_seen
             if present:
                 self._usb_first_seen.setdefault(model, self.clock())
             else:
                 self._usb_first_seen.pop(model, None)
+            hold = self.on_usb_hold
+            ble = [live.address for live in self.controllers.values()
+                   if live.model is model and live.connected and live.source in {"ble", "winrt"}]
+        if present and not was:
+            log.info("%s: in the USB grip (enumerated); choosing USB, holding Bluetooth", model.label)
+            for address in ble:
+                self.release_link(address)
+            if hold:
+                hold(model)
+        elif was and not present:
+            self.usb_unplugged(model)
+
+    def usb_unplugged(self, model: Model) -> None:
+        """A hand left the grip. Start a wireless search unless the user turned it off."""
+        if not self.cfg.usb_unplug_search:
+            log.info("%s: left the USB grip; wireless search is off, waiting for a wake or SYNC advertisement",
+                     model.label)
+            return
+        with self._lock:
+            self._search_until[model] = self.clock() + self.SEARCH_WINDOW_S
+            addresses = [live.address for live in self.controllers.values() if live.model is model]
+            addresses += [a for a, kind in self.cfg.remembered.items() if kind == model.value]
+            for address in addresses:
+                self._idle_disconnected.pop(guard_key(address), None)
+            search = self.on_wireless_search
+        log.info("%s: left the USB grip; searching wirelessly (scan, direct connect, wake)", model.label)
+        self.note(f"{model.label}: USB unplugged, searching wirelessly")
+        if search:
+            search(model)
+
+    def wireless_search_active(self, model: Model) -> bool:
+        with self._lock:
+            return self.clock() < self._search_until.get(model, 0.0)
+
+    def hand_location(self, model: Model) -> str:
+        """Where this hand is now: usb, usb-pending, wireless-seated, wireless or none."""
+        with self._lock:
+            usb_streaming = self.usb_active(model)
+            usb_present = model in self._usb_first_seen
+            ble = [live for live in self.controllers.values()
+                   if live.model is model and live.connected and live.source in {"ble", "winrt"}]
+            seated = any(live.grip_report_state is True for live in ble)
+        return choose_transport(usb_present, usb_streaming, bool(ble), seated)
+
+    def locations_text(self) -> str:
+        return ", ".join(f"{m.label}: {self.hand_location(m)}" for m in (Model.LEFT, Model.RIGHT))
 
     def usb_pending(self, model: Model) -> bool:
         """True while a USB interface is enumerated but has not reported yet.
@@ -798,7 +892,10 @@ class Hub:
                 # In both wireless captures these two status bits cleared
                 # when the controller was seated in the charging grip.
                 seated = (data[7] & 0xC0) == 0
-                if seated and live.source in {"ble", "winrt"} and self.usb_active(live.model):
+                if live.source in {"ble", "winrt"} and (self.usb_active(live.model)
+                                                        or (seated and self.usb_pending(live.model))):
+                    log.info("%s: BLE report while the USB grip owns this hand; switching to USB",
+                             live.model.label)
                     self.release_link(address)
                     self.detach(address, "Switched to USB")
                     return

@@ -116,6 +116,8 @@ class AppConfig:
     recal_passthrough: bool = False
     hid_enable: bool = True
     usb_grip: bool = True
+    # After a hand leaves the USB grip, scan and connect wirelessly right away.
+    usb_unplug_search: bool = True
     hidhide: bool = False
     # Extra physical pads, "vid:pid" hex. ViGEm and Microsoft ids are still refused.
     hid_allow: tuple[tuple[int, int], ...] = ()
@@ -276,6 +278,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     cfg.recal_passthrough = bool(recal.get("passthrough", cfg.recal_passthrough))
     hid = data.get("hid", {})
     cfg.usb_grip = bool(hid.get("usb_grip", cfg.usb_grip))
+    cfg.usb_unplug_search = bool(hid.get("usb_unplug_search", cfg.usb_unplug_search))
     cfg.hid_enable = bool(hid.get("enable", cfg.hid_enable))
     cfg.hidhide = bool(hid.get("hidhide", cfg.hidhide))
     allow_pairs: list[tuple[int, int]] = []
@@ -511,6 +514,7 @@ passthrough = {_toml_bool(cfg.recal_passthrough)}
 [hid]
 enable = {_toml_bool(cfg.hid_enable)}
 usb_grip = {_toml_bool(cfg.usb_grip)}
+usb_unplug_search = {_toml_bool(cfg.usb_unplug_search)}
 hidhide = {_toml_bool(cfg.hidhide)}
 # Extra physical pads only, as "vid:pid". 045e and ViGEm paths are never opened.
 allow = [{hid_allow}]

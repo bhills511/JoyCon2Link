@@ -249,8 +249,30 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
         elif hub.link_paused(address):
             task.cancel()
 
+    def hold_model(model):
+        """The USB grip owns this hand: drop its pending and half-open sessions."""
+        for address, other in list(known.items()):
+            if other is not model:
+                continue
+            timer = pending.pop(address, None)
+            if timer is not None:
+                timer.cancel()
+            live = hub.controllers.get(address)
+            task = sessions.get(address)
+            if task is not None and not (live and live.connected):
+                log.info("winrt: %s: USB grip owns the hand; cancelling its Bluetooth session", address)
+                task.cancel()
+
+    def search_model(model):
+        for address, other in list(known.items()):
+            if other is model:
+                log.info("winrt: %s: wireless search after USB unplug", address)
+                resume(address)
+
     hub.on_link_release = lambda address: loop.call_soon_threadsafe(release_session, address)
     hub.on_link_resume = lambda address: loop.call_soon_threadsafe(resume, address)
+    hub.on_usb_hold = lambda model: loop.call_soon_threadsafe(hold_model, model)
+    hub.on_wireless_search = lambda model: loop.call_soon_threadsafe(search_model, model)
     token = watcher.add_received(on_received)
     watcher.start()
     hub.note("Windows Bluetooth scan started. Hold SYNC to connect.")
@@ -283,6 +305,8 @@ async def run_winrt_radio(cfg, hub, stop) -> None:
         supervisor.cancel()
         hub.on_link_release = None
         hub.on_link_resume = None
+        hub.on_usb_hold = None
+        hub.on_wireless_search = None
         for timer in pending.values():
             timer.cancel()
         watcher.stop()

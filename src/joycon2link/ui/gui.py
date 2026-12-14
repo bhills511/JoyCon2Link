@@ -792,6 +792,12 @@ class SettingsPage(QWidget):
         self.usb_grip = QCheckBox("Prefer USB when the Joy-Con 2 grip is plugged in")
         self.usb_grip.setChecked(cfg.usb_grip)
         self.usb_grip.setToolTip("Uses each wired hand as soon as it sends input. Unplug to allow Bluetooth again.")
+        self.usb_search = QCheckBox("Search wirelessly when USB grip is unplugged")
+        self.usb_search.setChecked(cfg.usb_unplug_search)
+        self.usb_search.setToolTip(
+            "When a hand leaves the USB grip, scan and connect over Bluetooth right away. "
+            "Bonded hands wake on their own a few seconds after USB power is lost."
+        )
         self.close_tray = QCheckBox("Close button hides to the tray")
         self.close_tray.setChecked(cfg.close_to_tray)
         self.min_tray = QCheckBox("Minimize hides to the tray")
@@ -905,7 +911,10 @@ class SettingsPage(QWidget):
         self.hotkey.setPlaceholderText("off — example ctrl+alt+j")
         short.addRow("Layout hotkey", self.hotkey)
         flags = QVBoxLayout()
-        form.addRow("USB grip", self.usb_grip)
+        usb_box = QVBoxLayout()
+        usb_box.addWidget(self.usb_grip)
+        usb_box.addWidget(self.usb_search)
+        form.addRow("USB grip", _wrap(usb_box))
         for box in (self.close_tray, self.min_tray, self.start_min, self.start_win, self.show_console):
             flags.addWidget(box)
         form.addRow("Tray", _wrap(flags))
@@ -990,6 +999,7 @@ class SettingsPage(QWidget):
         cfg.recal_buttons = str(self.which.currentData())
         cfg.recal_passthrough = self.passthrough.isChecked()
         cfg.usb_grip = self.usb_grip.isChecked()
+        cfg.usb_unplug_search = self.usb_search.isChecked()
         cfg.close_to_tray = self.close_tray.isChecked()
         cfg.minimize_to_tray = self.min_tray.isChecked()
         cfg.start_minimized = self.start_min.isChecked()
