@@ -31,6 +31,8 @@ class GripWatcher:
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True, name="Grip USB")
         self.readers = {}
+        self.present = set()
+        self.silent = set()
 
     def start(self):
         self.thread.start()
@@ -49,20 +51,34 @@ class GripWatcher:
                 self.stop_event.wait(.5)
                 continue
             try:
+                seen = set()
                 for info in hid.enumerate(NINTENDO_VENDOR_ID):
                     side = usb_hand(info)
+                    if side:
+                        seen.add(side)
                     if not side or (side in self.readers and self.readers[side].is_alive()):
                         continue
                     reader = threading.Thread(target=self.read, args=(hid, side, info["path"]),
                                               daemon=True, name="USB " + side.value)
                     self.readers[side] = reader
                     reader.start()
+                self.sync_presence(seen)
             except Exception:
                 log.exception("Grip USB discovery")
                 self.stop_event.wait(3)
             self.stop_event.wait(.7)
         for reader in self.readers.values():
             reader.join(.5)
+
+    def sync_presence(self, seen):
+        for side in seen - self.present:
+            log.info("USB %s: HID interface enumerated, waiting for first report", side.value)
+            self.hub.usb_seen(side, True)
+        for side in self.present - seen:
+            log.info("USB %s: HID interface removed", side.value)
+            self.hub.usb_seen(side, False)
+            self.silent.discard(side)
+        self.present = set(seen)
 
     def read(self, hid, side, path):
         addr = "USB-" + side.value
@@ -75,10 +91,14 @@ class GripWatcher:
                 packet = device.read(64, 60)
                 payload = common(packet)
                 if payload is None:
+                    if packet and side not in self.silent and packet[0] != 5:
+                        log.info("USB %s: ignoring report id 0x%02x len %d", side.value, packet[0], len(packet))
+                        self.silent.add(side)
                     if packet:
                         self.stop_event.wait(.002)
                     continue
                 last = time.monotonic()
+                self.silent.discard(side)
                 if not active:
                     self.hub.attach(addr, side, interval_ms=None, latency=None,
                                     supervision_ms=None, dle_tx_octets=None, mtu=None, source="usb")
@@ -92,3 +112,6 @@ class GripWatcher:
             if active:
                 self.hub.detach(addr, "USB disconnected")
             device.close()
+            if not active and side not in self.silent:
+                log.info("USB %s: opened but no input report within 0.65 s, will retry", side.value)
+                self.silent.add(side)

@@ -480,7 +480,7 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             if info is None:
                 return
             address = str(advertisement.address)
-            if hub.usb_active(info.model) or hub.link_paused(address) or not hub.idle_reconnect_allowed(
+            if hub.usb_blocks_ble(info.model) or hub.link_paused(address) or not hub.idle_reconnect_allowed(
                 address, sync=info.sync_advertisement, advertisement=True
             ):
                 return
@@ -553,6 +553,11 @@ async def run_radio(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
             handed_to_scan = False
             used_fast_retry = False
             while not stop.is_set() and not hub.link_paused(address) and not hub.usb_active(model):
+                if hub.usb_pending(model):
+                    # Grip just powered the hand over USB. Wait for its first
+                    # report instead of racing it for the radio.
+                    await asyncio.sleep(.25)
+                    continue
                 connection = None
                 first_report = loop.create_future()
                 failed_setup = False

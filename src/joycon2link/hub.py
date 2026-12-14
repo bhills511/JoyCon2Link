@@ -160,6 +160,7 @@ class Hub:
         self._zl_state: dict[str, tuple[bool, bool]] = {}
         self._cadence_last: dict[str, float] = {}
         self._paused_links: set[str] = set()
+        self._usb_first_seen: dict[Model, float] = {}
         self._full_release: set[str] = set()
         self._idle_disconnected: dict[str, float] = {}
         self.controllers: dict[str, LiveController] = {}
@@ -493,6 +494,39 @@ class Hub:
                         self.detach(other.address, "Switched to USB")
         self.note(f"{model.label} {address} link {interval_ms} ms")
         self.refresh_leds()
+
+    USB_GRACE_S = 8.0
+
+    def usb_seen(self, model: Model, present: bool) -> None:
+        """Grip watcher: a USB HID interface for this hand is (not) enumerated.
+
+        Enumeration comes before the first 0x05 report. During that gap the
+        controller is on USB power and has dropped BLE, so a BLE reconnect or
+        pairing claim only fights the grip for the radio.
+        """
+        with self._lock:
+            if present:
+                self._usb_first_seen.setdefault(model, self.clock())
+            else:
+                self._usb_first_seen.pop(model, None)
+
+    def usb_pending(self, model: Model) -> bool:
+        """True while a USB interface is enumerated but has not reported yet.
+
+        Bounded by USB_GRACE_S so a grip that enumerates and never streams
+        cannot lock out wireless.
+        """
+        with self._lock:
+            since = self._usb_first_seen.get(model)
+            if since is None:
+                return False
+            live = self.controllers.get("USB-" + model.value)
+            if live and live.connected and live.source == "usb":
+                return False
+            return self.clock() - since < self.USB_GRACE_S
+
+    def usb_blocks_ble(self, model: Model) -> bool:
+        return self.usb_active(model) or self.usb_pending(model)
 
     def usb_active(self, model: Model) -> bool:
         with self._lock:

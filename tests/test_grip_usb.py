@@ -41,3 +41,33 @@ def test_wired_handoff_keeps_other_side():
     assert not hub.usb_active(Model.LEFT)
     attach(hub, 'left', Model.LEFT, 'ble')
     assert hub.controllers['left'].connected
+
+
+def test_usb_pending_gates_ble_until_report_or_grace():
+    hub = Hub(AppConfig())
+    now = [100.0]
+    hub.clock = lambda: now[0]
+    assert not hub.usb_blocks_ble(Model.LEFT)
+    hub.usb_seen(Model.LEFT, True)
+    assert hub.usb_pending(Model.LEFT) and hub.usb_blocks_ble(Model.LEFT)
+    assert not hub.usb_blocks_ble(Model.RIGHT)
+    now[0] += hub.USB_GRACE_S + .1          # enumerated but never streams: wireless allowed again
+    assert not hub.usb_blocks_ble(Model.LEFT)
+    hub.usb_seen(Model.LEFT, False)
+    hub.usb_seen(Model.LEFT, True)          # replug restarts the grace window
+    assert hub.usb_pending(Model.LEFT)
+    attach(hub, 'USB-left', Model.LEFT, 'usb')
+    assert not hub.usb_pending(Model.LEFT) and hub.usb_active(Model.LEFT)
+    hub.detach('USB-left', 'unplug')
+    hub.usb_seen(Model.LEFT, False)
+    assert not hub.usb_blocks_ble(Model.LEFT)
+
+
+def test_watcher_presence_transitions():
+    hub = Hub(AppConfig())
+    from joycon2link.input.grip_usb import GripWatcher
+    w = GripWatcher(hub)
+    w.sync_presence({Model.LEFT, Model.RIGHT})
+    assert hub.usb_pending(Model.LEFT) and hub.usb_pending(Model.RIGHT)
+    w.sync_presence({Model.RIGHT})
+    assert not hub.usb_pending(Model.LEFT) and hub.usb_pending(Model.RIGHT)
