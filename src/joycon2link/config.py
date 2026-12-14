@@ -119,6 +119,8 @@ class AppConfig:
     # After a hand leaves the USB grip, scan and connect wirelessly right away.
     usb_unplug_search: bool = True
     hidhide: bool = False
+    # Cloak the raw Joy-Con 2 HID nodes from other apps (Steam) while running.
+    hide_joycons: bool = True
     # Extra physical pads, "vid:pid" hex. ViGEm and Microsoft ids are still refused.
     hid_allow: tuple[tuple[int, int], ...] = ()
     # Per HID ident. Off until the user asks to hide that physical pad.
@@ -143,6 +145,8 @@ class AppConfig:
     mode_hold_s: float = 1.5
     mode_hold_buttons: str = "sl+sr"
     direct_virtual: bool = False
+    # Virtual Xbox pad while Lichii Direct is on: auto (only while Steam runs), on, off.
+    virtual_with_direct: str = "auto"
     direct_local_shortcuts: bool = False
     # Named grip profiles, e.g. "kart". Right now "kart" drives the toggle.
     profiles: dict[str, dict] = field(default_factory=dict)
@@ -281,6 +285,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     cfg.usb_unplug_search = bool(hid.get("usb_unplug_search", cfg.usb_unplug_search))
     cfg.hid_enable = bool(hid.get("enable", cfg.hid_enable))
     cfg.hidhide = bool(hid.get("hidhide", cfg.hidhide))
+    cfg.hide_joycons = bool(hid.get("hide_joycons", cfg.hide_joycons))
     allow_pairs: list[tuple[int, int]] = []
     for item in hid.get("allow", ()) or ():
         text = str(item).strip().lower().replace("usb:", "")
@@ -310,6 +315,8 @@ def load_config(path: Path | None = None) -> AppConfig:
     cfg.layout_hotkey = str(players.get("hotkey", cfg.layout_hotkey)).strip()
     cfg.mode_hold_s = float(players.get("mode_hold_s", cfg.mode_hold_s))
     cfg.direct_virtual = bool(players.get("direct_virtual", False))
+    mode = str(players.get("virtual_with_direct", "on" if cfg.direct_virtual else "auto")).lower()
+    cfg.virtual_with_direct = mode if mode in {"auto", "on", "off"} else "auto"
     cfg.direct_local_shortcuts = bool(players.get("direct_local_shortcuts", cfg.direct_local_shortcuts))
     cfg.mode_hold_buttons = str(players.get("mode_hold_buttons", cfg.mode_hold_buttons)).lower()
     cfg.active_profile = str(players.get("profile", cfg.active_profile)).strip().lower()
@@ -516,6 +523,8 @@ enable = {_toml_bool(cfg.hid_enable)}
 usb_grip = {_toml_bool(cfg.usb_grip)}
 usb_unplug_search = {_toml_bool(cfg.usb_unplug_search)}
 hidhide = {_toml_bool(cfg.hidhide)}
+# Hide the raw Joy-Cons from Steam and other apps while JoyCon2Link runs.
+hide_joycons = {_toml_bool(cfg.hide_joycons)}
 # Extra physical pads only, as "vid:pid". 045e and ViGEm paths are never opened.
 allow = [{hid_allow}]
 
@@ -543,6 +552,8 @@ hotkey = "{cfg.layout_hotkey}"
 mode_hold_s = {cfg.mode_hold_s}
 mode_hold_buttons = "{cfg.mode_hold_buttons}"
 direct_virtual = {_toml_bool(cfg.direct_virtual)}
+# Virtual Xbox pad while Lichii Direct is on: auto (only while Steam runs), on, off.
+virtual_with_direct = "{cfg.virtual_with_direct}"
 direct_local_shortcuts = {_toml_bool(cfg.direct_local_shortcuts)}
 profile = "{cfg.active_profile}"
 

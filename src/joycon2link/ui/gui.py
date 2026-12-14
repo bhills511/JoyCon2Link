@@ -691,9 +691,34 @@ class SettingsPage(QWidget):
                                  (hub.cfg.backend == "auto" and getattr(hub, "dedicated", False)))
         cfg = hub.cfg
         form = self.forms["General"]
-        self.virtual = QCheckBox("Also send a virtual controller to Steam and other apps (restart required)")
-        self.virtual.setChecked(cfg.direct_virtual)
-        form.addRow("Lichii Direct", self.virtual)
+        self.virtual_mode = QComboBox()
+        for label, value in (("Only while Steam is running (avoids double input in Lichii)", "auto"),
+                             ("Always", "on"), ("Never", "off")):
+            self.virtual_mode.addItem(label, value)
+        self.virtual_mode.setCurrentIndex(max(0, self.virtual_mode.findData(cfg.virtual_with_direct)))
+        self.virtual_mode.setToolTip(
+            "With Lichii Direct on, Lichii already gets the Joy-Cons. The virtual Xbox pad is for Steam "
+            "and other apps; in Lichii bind player 1 to Lichii Direct. Restart required."
+        )
+        form.addRow("Xbox pad with Lichii Direct", self.virtual_mode)
+        self.hide_joycons = QCheckBox("Hide Joy-Cons from other apps (Steam-friendly)")
+        self.hide_joycons.setChecked(cfg.hide_joycons)
+        self.hide_joycons.setToolTip(
+            "Uses HidHide so Steam and other apps only see JoyCon2Link's virtual Xbox pad. "
+            "Steam Input can stay on. Undone when JoyCon2Link exits."
+        )
+        self.hide_status = QLabel(self._hide_text())
+        self.hide_status.setWordWrap(True)
+        self.hide_setup = QPushButton("Set up hiding (asks for admin once)")
+        self.hide_setup.clicked.connect(self._setup_hiding)
+        self.hide_setup.setVisible("setup needed" in self.hide_status.text())
+        form.addRow("Steam", _row(self.hide_joycons, self.hide_setup))
+        form.addRow("", self.hide_status)
+        from PySide6.QtCore import QTimer as _QTimer
+
+        self._hide_timer = _QTimer(self)
+        self._hide_timer.timeout.connect(self._refresh_hide)
+        self._hide_timer.start(1000)
         short = self.forms["Shortcuts"]
         manual = self.forms["Manual"]
         mouse = self.forms["Mouse"]
@@ -935,6 +960,27 @@ class SettingsPage(QWidget):
         root.addWidget(self.pages, 1)
         root.addWidget(buttons)
 
+    def _hide_text(self) -> str:
+        cloak = getattr(self.hub, "cloak", None)
+        return "Joy-Con hiding: " + (cloak.status if cloak is not None else "starts with the controller session")
+
+    def _refresh_hide(self) -> None:
+        text = self._hide_text()
+        if self.hide_status.text() != text:
+            self.hide_status.setText(text)
+        self.hide_setup.setVisible("setup needed" in text)
+
+    def _setup_hiding(self) -> None:
+        cloak = getattr(self.hub, "cloak", None)
+        if cloak is None:
+            return
+        self.hide_setup.setEnabled(False)
+        message = cloak.install()
+        self.hide_setup.setEnabled(True)
+        self.hide_status.setText("Joy-Con hiding: " + message)
+        if message.startswith("Hiding is set up"):
+            cloak.set_enabled(self.hide_joycons.isChecked())
+
     def _save_profile(self) -> None:
         self.hub.save_profile("kart")
         self.save_profile.setText("Saved as kart")
@@ -1019,7 +1065,14 @@ class SettingsPage(QWidget):
             setattr(cfg, action + "_shortcut", local.isChecked())
             cfg.direct_actions[action] = direct.isChecked()
         cfg.direct_local_shortcuts = all(cfg.direct_actions.values())
-        cfg.direct_virtual = self.virtual.isChecked()
+        cfg.virtual_with_direct = str(self.virtual_mode.currentData())
+        cfg.direct_virtual = cfg.virtual_with_direct == "on"
+        hide = self.hide_joycons.isChecked()
+        if hide != cfg.hide_joycons:
+            cloak = getattr(self.hub, "cloak", None)
+            if cloak is not None:
+                cloak.set_enabled(hide)
+            cfg.hide_joycons = hide
         self.hub.release_mouse_buttons()
         cfg.mouse_policy = self.mouse_policy.currentData()
         cfg.mouse_target = self.mouse_target.currentData()

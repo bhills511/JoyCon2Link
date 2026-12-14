@@ -48,8 +48,35 @@ class LayoutFeedback(asyncio.DatagramProtocol):
 
 
 async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
-    virtual = cfg.virtual if hub.direct is None or cfg.direct_virtual else "none"
+    from joycon2link.output.steam_watch import SteamWatch, steam_running, virtual_pad_allowed
+
+    direct_active = hub.direct is not None
+    pad_mode = cfg.virtual_with_direct
+    virtual = cfg.virtual if not direct_active or pad_mode != "off" else "none"
     pads = VirtualPads(virtual, on_vibration=hub.apply_pad_rumble)
+    steam = SteamWatch().start() if direct_active and pad_mode == "auto" else None
+    pad_gate = {"allowed": None}
+
+    def pads_allowed() -> bool:
+        allowed = virtual_pad_allowed(direct_active, pad_mode, bool(steam and steam.running))
+        if allowed != pad_gate["allowed"]:
+            pad_gate["allowed"] = allowed
+            if not direct_active:
+                log.info("virtual Xbox pad: on")
+            elif allowed:
+                log.info("virtual Xbox pad: on (%s). In Lichii bind player 1 to Lichii Direct, not the Xbox pad, "
+                         "to avoid double input", "Steam is running" if pad_mode == "auto" else "always")
+            else:
+                log.info("virtual Xbox pad: off while Lichii Direct is on (%s)",
+                         "Steam is not running" if pad_mode == "auto" else "set to never")
+        return allowed
+
+    from joycon2link.input.hidhide_auto import HidHideManager
+
+    cloak = HidHideManager(cfg, steam=steam_running)
+    hub.cloak = cloak
+    hub.on_grip_enumerated = cloak.schedule_apply
+    threading.Thread(target=cloak.startup, daemon=True, name="HidHide").start()
     server: DsuServer | None = None
     if cfg.dsu_enable:
         server = DsuServer(cfg.dsu_host, cfg.dsu_port, server_id=0x4A43324C, on_rumble=hub.apply_rumble)
@@ -90,6 +117,8 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                         if hub.take_pad_reset():
                             pads.reset()
                         combined, devices = hub.gamepad_targets()
+                        if not pads_allowed():
+                            combined, devices = None, {}
                         pads.sync(combined, devices, reasons=hub.pad_reasons())
                         del state
                     except Exception as exc:
@@ -191,6 +220,10 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
         await asyncio.gather(pump_task, idle_task, return_exceptions=True)
         hub.release_mouse_buttons()
         pads.close()
+        if steam is not None:
+            steam.stop()
+        hub.on_grip_enumerated = None
+        await asyncio.to_thread(cloak.shutdown)
         if server is not None:
             server.close()
 

@@ -177,6 +177,10 @@ class Hub:
         # a wireless search for a hand that left the grip. Set by the transport.
         self.on_usb_hold = None
         self.on_wireless_search = None
+        # Steam-friendly hiding: the HidHideManager, and its hook for a hand
+        # that (re-)enumerated on the grip.
+        self.cloak = None
+        self.on_grip_enumerated = None
         self._usb_scanned = False
         self._started_at = time.monotonic()
         self._search_until: dict[Model, float] = {}
@@ -565,6 +569,9 @@ class Hub:
             ble = [live.address for live in self.controllers.values()
                    if live.model is model and live.connected and live.source in {"ble", "winrt"}]
         if present and not was:
+            hook = self.on_grip_enumerated
+            if hook:
+                hook(model)
             with self._lock:
                 settling = self._unplug_due.pop(model, None) is not None
             if settling:
