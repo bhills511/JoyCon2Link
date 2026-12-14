@@ -701,6 +701,15 @@ class SettingsPage(QWidget):
             "and other apps; in Lichii bind player 1 to Lichii Direct. Restart required."
         )
         form.addRow("Xbox pad with Lichii Direct", self.virtual_mode)
+        self.focus_handoff = QCheckBox("Hand off by focused window (Lichii vs. Steam and other apps)")
+        self.focus_handoff.setChecked(cfg.focus_handoff)
+        self.focus_handoff.setToolTip(
+            "With Lichii Direct on: while Lichii is in front it gets the Joy-Cons through Lichii Direct and "
+            "the Xbox pad only sends Guide (tap Home for the Steam overlay; tap Home again to go back, hold "
+            "Home to go back without Guide; Capture+Home is HOME in Lichii). Any other window gets the full "
+            "Xbox pad and Lichii Direct goes idle. Restart required."
+        )
+        form.addRow("", self.focus_handoff)
         self.hide_joycons = QCheckBox("Hide Joy-Cons from other apps (Steam-friendly)")
         self.hide_joycons.setChecked(cfg.hide_joycons)
         self.hide_joycons.setToolTip(
@@ -1073,6 +1082,7 @@ class SettingsPage(QWidget):
         cfg.direct_local_shortcuts = all(cfg.direct_actions.values())
         cfg.virtual_with_direct = str(self.virtual_mode.currentData())
         cfg.direct_virtual = cfg.virtual_with_direct == "on"
+        cfg.focus_handoff = self.focus_handoff.isChecked()
         hide = self.hide_joycons.isChecked()
         if hide != cfg.hide_joycons:
             cloak = getattr(self.hub, "cloak", None)

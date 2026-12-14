@@ -1,0 +1,97 @@
+From: JoyCon2Link Grip Preview 9
+Subject: [PATCH] input: leave the Joy-Con 2 hands to JoyCon2Link while Lichii Direct is on
+
+Apply on top of Lichii-JoyCon2Link-Direct.patch (Lichii build 650).
+
+Only when Settings -> Controls -> Advanced -> JoyCon2Link Direct is enabled, SDL is told, in
+code and before SDL_Init, to leave the Joy-Con 2 hands alone:
+  SDL_JOYSTICK_HIDAPI_SWITCH2=0
+  SDL_HIDAPI_IGNORE_DEVICES        += 0x057E/0x2066,0x057E/0x2067
+  SDL_GAMECONTROLLER_IGNORE_DEVICES += 0x057E/0x2066,0x057E/0x2067
+(Joy-Con 2 R/L use the same IDs over USB and Bluetooth LE.) The hints use override priority, so
+they hold however Lichii is launched (Steam non-Steam game, shortcut, script). Without this, SDL's
+Switch 2 HIDAPI driver opens the hands' USB vendor interface (MI_01) through libusb, which blocks
+JoyCon2Link's player LEDs and USB motion init while the hands sit in the charging grip.
+
+With Lichii Direct off nothing changes (stock behaviour). SDL is set up once per Lichii start
+(GRenderWindow -> InputSubsystem::Initialize), so toggling the setting applies after restarting
+Lichii; if it is switched off, the next SDL start resets the three hints to stock.
+
+Note: SDL_JOYSTICK_HIDAPI_SWITCH2=0 also turns off SDL's driver for other Switch 2 pads (Pro
+Controller 2, NSO GameCube) while Lichii Direct is on.
+
+diff --git a/src/input_common/drivers/sdl_driver.cpp b/src/input_common/drivers/sdl_driver.cpp
+index bbccb34..0788708 100644
+--- a/src/input_common/drivers/sdl_driver.cpp
++++ b/src/input_common/drivers/sdl_driver.cpp
+@@ -1104,6 +1104,60 @@ void SDLDriver::CloseJoysticks() {
+     joystick_map.clear();
+ }
+ 
++namespace {
++
++// JoyCon2Link Direct (JC2L-friendly SDL hints)
++// When Lichii Direct is on, JoyCon2Link owns the Joy-Con 2 hands and sends their input, motion and
++// buttons to Lichii itself. SDL must then leave the hands alone: its Switch 2 HIDAPI driver opens the
++// hands' USB vendor interface (MI_01) through libusb, which blocks JoyCon2Link from setting the player
++// LEDs and initialising USB motion, and it would add a second copy of the hands' input. The hints are
++// set with override priority so they apply however Lichii is launched (Steam, a shortcut, a script),
++// even if the environment says otherwise. With Lichii Direct off nothing here runs, so SDL behaves
++// exactly as stock. SDL is set up once per Lichii start, so a change to the setting applies the next
++// time Lichii starts.
++constexpr const char* kJc2lSwitch2Hint = "SDL_JOYSTICK_HIDAPI_SWITCH2";
++constexpr const char* kJc2lHidapiIgnoreHint = "SDL_HIDAPI_IGNORE_DEVICES";
++constexpr const char* kJc2lGamepadIgnoreHint = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
++// Joy-Con 2 (R) 057E:2066 and Joy-Con 2 (L) 057E:2067. USB and Bluetooth LE use the same IDs.
++constexpr const char* kJc2lJoyCon2Ids = "0x057E/0x2066,0x057E/0x2067";
++bool jc2l_hints_applied = false;
++
++std::string Jc2lMergedIgnoreList(const char* hint) {
++    std::string merged{kJc2lJoyCon2Ids};
++    const char* current = SDL_GetHint(hint);
++    if (current != nullptr && *current != '\0') {
++        merged = std::string(current) + "," + merged;
++    }
++    return merged;
++}
++
++void ApplyJoyCon2LinkDirectHints(bool direct) {
++    if (!direct) {
++        if (jc2l_hints_applied) {
++            // Lichii Direct was switched off since the last start of SDL: give stock values back.
++            SDL_ResetHint(kJc2lSwitch2Hint);
++            SDL_ResetHint(kJc2lHidapiIgnoreHint);
++            SDL_ResetHint(kJc2lGamepadIgnoreHint);
++            jc2l_hints_applied = false;
++        }
++        return;
++    }
++    if (jc2l_hints_applied) {
++        return;
++    }
++    const std::string hidapi_ignore = Jc2lMergedIgnoreList(kJc2lHidapiIgnoreHint);
++    const std::string gamepad_ignore = Jc2lMergedIgnoreList(kJc2lGamepadIgnoreHint);
++    SDL_SetHintWithPriority(kJc2lSwitch2Hint, "0", SDL_HINT_OVERRIDE);
++    SDL_SetHintWithPriority(kJc2lHidapiIgnoreHint, hidapi_ignore.c_str(), SDL_HINT_OVERRIDE);
++    SDL_SetHintWithPriority(kJc2lGamepadIgnoreHint, gamepad_ignore.c_str(), SDL_HINT_OVERRIDE);
++    jc2l_hints_applied = true;
++    LOG_INFO(Input,
++             "JoyCon2Link Direct is on: SDL leaves the Joy-Con 2 hands (057E:2066, 057E:2067) to "
++             "JoyCon2Link (SDL Switch 2 HIDAPI driver off)");
++}
++
++} // namespace
++
+ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
+     // Set our application name. Passed to DBus by SDL and visible to the user through their
+     // desktop environment, and read by the audio backends to name the audio stream.
+@@ -1154,6 +1208,9 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
+     // driver on Linux.
+     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
+ 
++    // JoyCon2Link Direct: keep SDL off the Joy-Con 2 hands. Must run before SDL_Init below.
++    ApplyJoyCon2LinkDirectHints(Settings::values.enable_joycon2link_direct.GetValue());
++
+     // If the frontend is going to manage the event loop, then we don't start one here
+     start_thread = SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD) == 0;
+     if (start_thread) {

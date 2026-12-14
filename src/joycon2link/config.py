@@ -147,6 +147,9 @@ class AppConfig:
     direct_virtual: bool = False
     # Virtual Xbox pad while Lichii Direct is on: auto (only while Steam runs), on, off.
     virtual_with_direct: str = "auto"
+    # Focus-aware hand-off (Lichii Direct on): Lichii in front gets Lichii Direct, any other
+    # window gets the Xbox pad; Home taps Guide for the Steam overlay over Lichii.
+    focus_handoff: bool = True
     direct_local_shortcuts: bool = False
     # Named grip profiles, e.g. "kart". Right now "kart" drives the toggle.
     profiles: dict[str, dict] = field(default_factory=dict)
@@ -318,6 +321,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     mode = str(players.get("virtual_with_direct", "on" if cfg.direct_virtual else "auto")).lower()
     cfg.virtual_with_direct = mode if mode in {"auto", "on", "off"} else "auto"
     cfg.direct_local_shortcuts = bool(players.get("direct_local_shortcuts", cfg.direct_local_shortcuts))
+    cfg.focus_handoff = bool(players.get("focus_handoff", cfg.focus_handoff))
     cfg.mode_hold_buttons = str(players.get("mode_hold_buttons", cfg.mode_hold_buttons)).lower()
     cfg.active_profile = str(players.get("profile", cfg.active_profile)).strip().lower()
     profiles = data.get("profiles", {})
@@ -554,6 +558,9 @@ mode_hold_buttons = "{cfg.mode_hold_buttons}"
 direct_virtual = {_toml_bool(cfg.direct_virtual)}
 # Virtual Xbox pad while Lichii Direct is on: auto (only while Steam runs), on, off.
 virtual_with_direct = "{cfg.virtual_with_direct}"
+# Lichii Direct on: Lichii in front gets Lichii Direct (Xbox pad Guide only, Home opens the Steam
+# overlay), any other window gets the Xbox pad. Capture+Home = Switch HOME in Lichii.
+focus_handoff = {_toml_bool(cfg.focus_handoff)}
 direct_local_shortcuts = {_toml_bool(cfg.direct_local_shortcuts)}
 profile = "{cfg.active_profile}"
 

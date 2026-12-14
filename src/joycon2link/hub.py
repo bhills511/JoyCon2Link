@@ -169,6 +169,8 @@ class Hub:
     def __init__(self, cfg: AppConfig, *, direct: LichiiDirect | None = None) -> None:
         self.direct = direct
         self.cfg = cfg
+        # Focus-aware hand-off (output.focus.FocusHandoff) or None. Set by the app.
+        self.focus = None
         self._lock = threading.RLock()
         self.mode_gesture = ModeGesture(cfg.mode_hold_s, cfg.mode_hold_buttons)
         self.on_link_resume = None
@@ -989,10 +991,20 @@ class Hub:
             live.has_input = True
             if self.direct is not None and live.model in (Model.LEFT, Model.RIGHT):
                 right = live.model is Model.RIGHT
-                self.direct.send(
-                    int(right), live.last_buttons, live.last_right if right else live.last_left,
-                    report.accel, report.gyro,
-                )
+                focus = self.focus
+                buttons = live.last_buttons
+                if focus is not None:
+                    focus.observe(int(right), buttons)
+                    buttons = focus.direct_buttons(buttons)
+                if buttons is None:
+                    # Another window (or the Steam overlay) has the Joy-Cons: keep Lichii
+                    # Direct connected but neutral.
+                    self.direct.send(int(right))
+                else:
+                    self.direct.send(
+                        int(right), buttons, live.last_right if right else live.last_left,
+                        report.accel, report.gyro,
+                    )
             if report.accel is not None and report.gyro is not None:
                 accel_g = tuple(v / self._motion.accel_lsb_per_g for v in report.accel)
                 gyro_dps = tuple(
@@ -1125,10 +1137,11 @@ class Hub:
                 live.mouse_held.clear()
                 if sample is None:
                     return
-                self.direct.send_optical(
-                    int(live.model is Model.RIGHT), sample.x, sample.y,
-                    on_surface=not sample.lifted,
-                )
+                if self.focus is None or self.focus.direct_live():
+                    self.direct.send_optical(
+                        int(live.model is Model.RIGHT), sample.x, sample.y,
+                        on_surface=not sample.lifted,
+                    )
                 return
             mapping = DEFAULT_CLICK_MAP.get(live.model.value, {})
             lifted = delta is not None and delta.lifted

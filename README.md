@@ -242,6 +242,43 @@ Run `git apply --check <patch-path>`, then `git apply <patch-path>` and rebuild.
 Do not stack older Direct or Motion Preview patches. To use a precompiled
 companion, choose **Install or update Lichii Direct** in Emulator setup.
 
+### Lichii Direct with Steam open (Grip Preview 9)
+
+Many people keep Steam open and start Lichii from Steam as a non-Steam game, for the library
+and the Steam overlay. Two changes make that work with Lichii Direct:
+
+**Lichii side.** [Lichii-JoyCon2Link-Direct-JC2L-friendly-SDL.patch](patches/Lichii-JoyCon2Link-Direct-JC2L-friendly-SDL.patch)
+applies on top of `Lichii-JoyCon2Link-Direct.patch`. Only while **JoyCon2Link Direct** is enabled
+in Lichii (Settings → Controls → Advanced), Lichii tells SDL in code, before SDL starts, to leave
+the Joy-Con 2 hands alone (`SDL_JOYSTICK_HIDAPI_SWITCH2=0`, and `0x057E/0x2066,0x057E/0x2067`
+added to `SDL_HIDAPI_IGNORE_DEVICES` and `SDL_GAMECONTROLLER_IGNORE_DEVICES`; USB and Bluetooth
+use the same IDs). This works however Lichii is launched, including from Steam. Without it,
+Lichii's SDL holds the hands' USB vendor interface while they sit in the charging grip, and
+JoyCon2Link cannot set the player LEDs or start USB motion. With Lichii Direct off, Lichii behaves
+exactly as stock. Lichii sets SDL up once per start, so a change to the setting applies after
+restarting Lichii. While Direct is on, SDL's driver for other Switch 2 pads (Pro Controller 2,
+NSO GameCube) is off too. The older `Lichii-Direct-JC2L-friendly.cmd` launcher (environment
+variables) still works for launches outside Steam but is no longer needed with this build.
+
+**JoyCon2Link side: focus hand-off** (Settings → General, "Hand off by focused window", on by
+default, only used with Lichii Direct; `[players] focus_handoff`):
+
+- Lichii (any process named `Lichii*`) in front: Lichii Direct gets the Joy-Cons. The virtual
+  Xbox pad stays idle except Guide.
+- Tap **Home**: the Xbox pad sends a Guide tap, so the Steam overlay opens over Lichii, and the
+  full pad now drives the overlay while Lichii Direct goes neutral. Tap **Home** again to close
+  the overlay and give control back to Lichii. If you closed the overlay another way (B, mouse),
+  **hold Home** for about a second to return to Lichii without a Guide tap.
+- **Capture + Home** sends HOME to Lichii (Switch HOME menu). When Steam is not running, Home
+  just goes to Lichii.
+- Any other window in front (Steam Big Picture, another emulator, a PC game): the Xbox pad is
+  fully live and Lichii Direct is neutral (connected, no buttons, centred sticks, no motion).
+
+With the hand-off on, the Xbox pad stays plugged in even when Steam is closed (unless "Xbox pad
+with Lichii Direct" is set to Never), because the hand-off already prevents double input. In
+Lichii keep player 1 on Lichii Direct, not the Xbox pad. The Steam overlay draws inside Lichii's
+window and Steam has no public "overlay open" signal, which is why overlay mode follows Home taps.
+
 Settings opens inside the main window. Shortcuts has independent Manual and
 Direct choices. If both actions use SL + SR, Manual prioritizes the grip profile
 and Direct prioritizes mouse mode. Lichii owns its own Join/Split hotkey.

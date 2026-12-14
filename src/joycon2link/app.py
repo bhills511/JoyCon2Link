@@ -56,8 +56,24 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
     pads = VirtualPads(virtual, on_vibration=hub.apply_pad_rumble)
     steam = SteamWatch().start() if direct_active and pad_mode == "auto" else None
     pad_gate = {"allowed": None}
+    from joycon2link.output.focus import FocusHandoff, handoff_active
+
+    focus = None
+    if handoff_active(cfg.focus_handoff, direct_active):
+        if steam is None:
+            steam = SteamWatch().start()
+        focus = FocusHandoff(steam=lambda: bool(steam and steam.running))
+        hub.focus = focus
+        log.info("focus hand-off: on. Lichii in front gets Lichii Direct, other windows get the Xbox pad; "
+                 "Home taps Guide for the Steam overlay, Capture+Home is HOME in Lichii")
 
     def pads_allowed() -> bool:
+        if focus is not None and pad_mode != "off":
+            # The hand-off already keeps the pad idle while Lichii is in front.
+            if pad_gate["allowed"] is not True:
+                pad_gate["allowed"] = True
+                log.info("virtual Xbox pad: on (focus hand-off routes input by window)")
+            return True
         allowed = virtual_pad_allowed(direct_active, pad_mode, bool(steam and steam.running))
         if allowed != pad_gate["allowed"]:
             pad_gate["allowed"] = allowed
@@ -117,6 +133,9 @@ async def _serve(cfg: AppConfig, hub: Hub, stop: asyncio.Event) -> None:
                         if hub.take_pad_reset():
                             pads.reset()
                         combined, devices = hub.gamepad_targets()
+                        if focus is not None:
+                            focus.poll()
+                            combined, devices = focus.filter_targets(combined, devices)
                         if not pads_allowed():
                             combined, devices = None, {}
                         pads.sync(combined, devices, reasons=hub.pad_reasons())
