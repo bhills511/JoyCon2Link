@@ -9,7 +9,7 @@ one-time elevated setup installs:
   privileges for the current user, started on demand with schtasks /run.
 
 The helper takes one request from %LOCALAPPDATA%\JoyCon2Link\hidhide\request.json
-(apply, restore or dryrun), validates it, and writes result.json. What it
+(apply, restore, release_vendor or dryrun), validates it, and writes result.json. What it
 changed is kept in %ProgramData%\JoyCon2Link\hidhide-saved.json so a crash can
 be undone on the next start. It only ever hides Nintendo Switch 2 controller
 HID nodes and only allow-lists JoyCon2Link.exe (or python.exe for source runs).
@@ -85,6 +85,19 @@ try {
       if ([string]$state.cloak -match 'off') { Invoke-Cli @('--cloak-off') | Out-Null } else { Invoke-Cli @('--cloak-on') | Out-Null }
       Remove-Item -LiteralPath $saved -Force
       Write-Result $true 'restored the previous HidHide settings' @() $id ([string]$state.cloak)
+    }
+    'release_vendor' {
+      # Restart only the Joy-Con vendor (MI_01, WinUSB) interface of the named hand so a program
+      # that grabbed it first lets go. Not a driver change; the HID interface is untouched.
+      $allowed = @(0x2066, 0x2067, 0x2069, 0x2073)
+      $want = @($req.products | ForEach-Object { [int]$_ } | Where-Object { $allowed -contains $_ })
+      $n = 0; $bad = 0
+      foreach ($d in @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue)) {
+        if ($d.InstanceId -match '^USB\VID_057E&PID_([0-9A-Fa-f]{4})&MI_01\') {
+          if ($want -contains [Convert]::ToInt32($Matches[1], 16)) {
+            & pnputil.exe /restart-device "$($d.InstanceId)" 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { $n++ } else { $bad++ } } } }
+      Write-Result (($n -gt 0) -and ($bad -eq 0)) ("restarted {0} Joy-Con vendor interface(s), {1} failed" -f $n, $bad) @() $id $cloakNow
     }
     default { Write-Result $false ("unknown action " + $req.action) @() $id $cloakNow; exit 4 }
   }

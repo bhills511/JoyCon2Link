@@ -93,6 +93,8 @@ class HidHideManager:
         self.hidden: list[str] = []
         self.status = "not hidden: setting is off"
         self.on_status = None
+        self.update_needed = False
+        self.vendor_status = ""
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
 
@@ -226,6 +228,25 @@ class HidHideManager:
         except Exception:
             log.exception("Joy-Con hiding: restore on exit failed")
 
+    def release_vendor(self, product: int) -> bool:
+        # Ask the helper to restart one hand's Joy-Con vendor interface (MI_01) so a program
+        # that grabbed it first lets go. Only with hiding on; never touches the HID interface.
+        if not getattr(self.cfg, "hide_joycons", True):
+            self.vendor_status = "not released: hiding is off in Settings"
+            return False
+        blocked = self.blocker()
+        if blocked:
+            self.vendor_status = blocked
+            return False
+        ok, message, _ = self.request("release_vendor", products=[int(product)])
+        if not ok and "unknown action" in message:
+            self.update_needed = True
+            self.vendor_status = ("helper update needed (Settings > General > Set up hiding, asks for admin once)")
+        else:
+            self.vendor_status = message if not ok else "released"
+        log.info("Joy-Con vendor interface release: %s", self.vendor_status)
+        return ok
+
     def schedule_apply(self, *_args) -> None:
         """The grip enumerated a hand: hide its (possibly new) HID node."""
         if not getattr(self.cfg, "hide_joycons", True):
@@ -279,6 +300,7 @@ class HidHideManager:
             if out.exists():
                 text = out.read_text(encoding="utf-8-sig", errors="replace").strip()
                 if text == "ok":
+                    self.update_needed = False
                     return "Hiding is set up. JoyCon2Link can now hide the Joy-Cons without asking again."
                 return f"Setup failed: {text}"
             self.sleep(0.5)

@@ -181,6 +181,7 @@ class Hub:
         # that (re-)enumerated on the grip.
         self.cloak = None
         self.on_grip_enumerated = None
+        self.usb_cmd_status: dict[str, str] = {}
         self._usb_scanned = False
         self._started_at = time.monotonic()
         self._search_until: dict[Model, float] = {}

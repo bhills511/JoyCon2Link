@@ -20,6 +20,9 @@ SIDES = {PRODUCT_LEFT: Model.LEFT, PRODUCT_RIGHT: Model.RIGHT}
 SWITCH_AFTER_S = 0.5      # on 0x07/0x08 this long before asking for 0x05
 SWITCH_RETRY_S = 6.0
 SWITCH_TRIES = 3
+SWITCH_SLOW_S = 30.0      # after SWITCH_TRIES quick tries, keep trying at this pace
+LED_TICK_S = 0.25
+LED_RETRY_S = (4.0, 10.0, 30.0)
 
 
 def usb_hand(info):
@@ -56,13 +59,27 @@ class GripWatcher:
         self.mode = {}
         self.select_common = select_common
         self._switch = {}
+        from joycon2link.input.grip_cmd import GripBulk
+
+        # Keeps each docked hand's vendor interface open: select-0x05 and the
+        # player LEDs go over it, and nobody else can take it while we hold it.
+        self.bulk = GripBulk(release=self._release_vendor)
+        self.bulk_thread = threading.Thread(target=self._bulk_loop, daemon=True, name="Grip bulk")
+        self._led_want = {}
+        self._led_fail = {}
+        self._led_next = {}
+        self._said = {}
 
     def start(self):
         self.thread.start()
+        self.bulk_thread.start()
 
     def stop(self):
         self.stop_event.set()
         self.thread.join(2)
+        if self.bulk_thread.is_alive():
+            self.bulk_thread.join(2)
+        self.bulk.close_all()
 
     def run(self):
         try:
@@ -106,6 +123,11 @@ class GripWatcher:
             self.silent.discard(side)
             self.mode.pop(side, None)
             self._switch.pop(side, None)
+            self.bulk.close(side)
+            self._led_want.pop(side, None)
+            self._led_fail.pop(side, None)
+            self._led_next.pop(side, None)
+            self._said.pop(side, None)
             self.hub.usb_seen(side, False)
         self.present = set(seen)
 
@@ -126,7 +148,8 @@ class GripWatcher:
 
         state = self._switch.setdefault(side, [0, 0.0])
         now = time.monotonic()
-        if state[0] >= SWITCH_TRIES or now - started < SWITCH_AFTER_S or now - state[1] < SWITCH_RETRY_S:
+        pace = SWITCH_RETRY_S if state[0] < SWITCH_TRIES else SWITCH_SLOW_S
+        if now - started < SWITCH_AFTER_S or now - state[1] < pace:
             return
         state[0] += 1
         state[1] = now
@@ -134,14 +157,72 @@ class GripWatcher:
                          name="USB cmd " + side.value).start()
 
     def _run_switch(self, side, attempt):
-        select = self.select_common
-        if select is None:
-            from joycon2link.input.grip_cmd import select_common as select
+        select = self.select_common or self.bulk.select_common
         try:
             result = select(side)
         except Exception as exc:
             result = "failed (%s)" % exc
         log.info("USB %s: ask for report 0x05 (try %d): %s", side.value, attempt, result)
+
+    # ---- vendor interface: held open, player LEDs ---------------------------
+    def _release_vendor(self, side):
+        cloak = getattr(self.hub, "cloak", None)
+        release = getattr(cloak, "release_vendor", None)
+        if release is None:
+            return False
+        return bool(release(PRODUCT_LEFT if side is Model.LEFT else PRODUCT_RIGHT))
+
+    def _say(self, side, text):
+        if self._said.get(side) != text:
+            self._said[side] = text
+            log.info("USB %s: %s", side.value, text)
+
+    def _bulk_loop(self):
+        while not self.stop_event.wait(LED_TICK_S):
+            for side in list(self.present):
+                try:
+                    self._service(side)
+                except Exception:
+                    log.exception("Grip bulk %s", side.value)
+            self._publish_status()
+
+    def _publish_status(self):
+        self.hub.usb_cmd_status = {side.value: self.bulk.status.get(side, "") for side in self.present}
+
+    def _service(self, side):
+        now = time.monotonic()
+        addr = "USB-" + side.value
+        for kind, payload in self.hub.drain_feedback(addr):
+            if kind == "led":
+                self._led_want[side] = int(payload) & 0x0F
+        if now < self._led_next.get(side, 0.0):
+            return
+        if not self.bulk.is_open(side):
+            ok, text = self.bulk.open(side)
+            if not ok:
+                self._schedule_retry(side, now)
+                self._say(side, "vendor interface not available, so no player LEDs or 0x05 request yet: " + text)
+                return
+            self._led_fail.pop(side, None)
+            self._say(side, "vendor interface open (held while docked)")
+        want = self._led_want.get(side)
+        if want is None and addr in self.hub.controllers:
+            want = self.hub.led_mask_for(addr)
+            self._led_want[side] = want
+        if want is None or self.bulk.led_sent.get(side) == want:
+            return
+        result = self.bulk.set_led(side, want)
+        if result == "LED set":
+            self._led_fail.pop(side, None)
+            self._say(side, "player LED set to 0x%02x over USB" % want)
+        else:
+            self._schedule_retry(side, now)
+            self._say(side, "player LED not set: " + result)
+
+    def _schedule_retry(self, side, now):
+        tries = self._led_fail.get(side, 0)
+        self._led_fail[side] = tries + 1
+        self._led_next[side] = now + LED_RETRY_S[min(tries, len(LED_RETRY_S) - 1)]
 
     def read(self, hid, side, path):
         addr = "USB-" + side.value

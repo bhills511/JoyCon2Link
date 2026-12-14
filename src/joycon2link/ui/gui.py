@@ -962,7 +962,13 @@ class SettingsPage(QWidget):
 
     def _hide_text(self) -> str:
         cloak = getattr(self.hub, "cloak", None)
-        return "Joy-Con hiding: " + (cloak.status if cloak is not None else "starts with the controller session")
+        text = "Joy-Con hiding: " + (cloak.status if cloak is not None else "starts with the controller session")
+        if cloak is not None and getattr(cloak, "update_needed", False):
+            text += ". USB commands: " + cloak.vendor_status.replace("helper update needed", "setup needed (helper update)")
+        bulk = getattr(self.hub, "usb_cmd_status", None) or {}
+        if bulk:
+            text += ". USB grip commands: " + ", ".join(f"{side} {state or '...'}" for side, state in sorted(bulk.items()))
+        return text
 
     def _refresh_hide(self) -> None:
         text = self._hide_text()
